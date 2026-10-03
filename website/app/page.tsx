@@ -45,7 +45,7 @@ const features = [
     label: '常驻',
     title: '关掉窗口，隧道继续运行。',
     description:
-      '窗口打开时使用完整 macOS 系统菜单；关闭后隐藏 Dock 图标并留在菜单栏。还可选择登录 Mac 时打开，并在应用启动后运行当前 Tunnel。',
+      '窗口打开时使用完整 macOS 系统菜单；关闭后隐藏 Dock 图标并留在菜单栏。登录 Mac 时自动打开只保留菜单栏，不弹出主窗口。也可在应用启动后运行当前 Tunnel。',
   },
   {
     label: '更新',

@@ -4,7 +4,7 @@ struct ConfigurationEditorView: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var yamlPreview = ""
-    @State private var cachedValidationIssues: [ConfigValidationIssue] = []
+    @State private var yamlRefreshTask: Task<Void, Never>?
 
     private var draftDocument: CloudflaredConfigDocument? {
         get { model.configurationDraft }
@@ -39,10 +39,13 @@ struct ConfigurationEditorView: View {
             if model.configurationDraft == nil {
                 synchronizeDraft(with: model.configDocument)
             }
-            refreshEditorCaches(draftDocument)
+            refreshYAMLPreview(draftDocument, immediately: true)
         }
         .onChange(of: model.configurationDraft) { _, document in
-            refreshEditorCaches(document)
+            refreshYAMLPreview(document)
+        }
+        .onDisappear {
+            yamlRefreshTask?.cancel()
         }
     }
 
@@ -337,7 +340,7 @@ struct ConfigurationEditorView: View {
     }
 
     private var validationIssues: [ConfigValidationIssue] {
-        cachedValidationIssues
+        draftDocument?.validationIssues() ?? []
     }
 
     private var globalIssues: [ConfigValidationIssue] {
@@ -526,12 +529,23 @@ struct ConfigurationEditorView: View {
 
     private func synchronizeDraft(with document: CloudflaredConfigDocument?) {
         draftDocument = document
-        refreshEditorCaches(document)
+        refreshYAMLPreview(document, immediately: true)
     }
 
-    private func refreshEditorCaches(_ document: CloudflaredConfigDocument?) {
-        cachedValidationIssues = document?.validationIssues() ?? []
-        yamlPreview = document.map { CloudflaredConfigSerializer().serialize($0) } ?? ""
+    private func refreshYAMLPreview(
+        _ document: CloudflaredConfigDocument?,
+        immediately: Bool = false
+    ) {
+        yamlRefreshTask?.cancel()
+        if immediately {
+            yamlPreview = document.map { CloudflaredConfigSerializer().serialize($0) } ?? ""
+            return
+        }
+        yamlRefreshTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            guard !Task.isCancelled else { return }
+            yamlPreview = model.configurationDraft.map { CloudflaredConfigSerializer().serialize($0) } ?? ""
+        }
     }
 
     private func panel<Content: View>(@ViewBuilder content: () -> Content) -> some View {

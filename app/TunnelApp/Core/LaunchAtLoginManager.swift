@@ -51,10 +51,20 @@ enum LaunchAgentLoginItem {
     static let label = AppIdentity.launchAgentLabel
     static let legacyLabels = AppIdentity.legacyLaunchAgentLabels
 
+    static func programArguments(opening bundleURL: URL) -> [String] {
+        [
+            "/usr/bin/open",
+            "-g",
+            bundleURL.path,
+            "--args",
+            AppLaunchContext.launchedAtLoginArgument
+        ]
+    }
+
     static func propertyListData(opening bundleURL: URL) throws -> Data {
         let contents: [String: Any] = [
             "Label": label,
-            "ProgramArguments": ["/usr/bin/open", bundleURL.path],
+            "ProgramArguments": programArguments(opening: bundleURL),
             "RunAtLoad": true,
             "LimitLoadToSessionType": "Aqua",
             "AssociatedBundleIdentifiers": [AppIdentity.bundleIdentifier]
@@ -230,6 +240,39 @@ struct SystemLaunchAtLoginManager: LaunchAtLoginManaging, @unchecked Sendable {
                 .joined(separator: " ")
             throw LaunchAtLoginError.registrationFailed(details)
         }
+    }
+
+    func refreshLaunchAgentProgramArgumentsIfNeeded() throws {
+        guard AppBundleLocation.classify(
+            bundleURL: bundleURL,
+            homeDirectory: homeDirectory
+        ).blocker == nil else {
+            return
+        }
+
+        let plistURL = launchAgentPlistURL
+        guard fileManager.fileExists(atPath: plistURL.path) else { return }
+
+        let expectedArguments = LaunchAgentLoginItem.programArguments(opening: bundleURL)
+        if let existing = try? Data(contentsOf: plistURL),
+           let object = try? PropertyListSerialization.propertyList(from: existing, options: [], format: nil),
+           let plist = object as? [String: Any],
+           let arguments = plist["ProgramArguments"] as? [String],
+           arguments == expectedArguments {
+            return
+        }
+
+        switch serviceStatus() {
+        case .enabled, .requiresApproval:
+            try removeLaunchAgents(labels: [LaunchAgentLoginItem.label])
+            return
+        case .notRegistered, .notFound:
+            break
+        @unknown default:
+            break
+        }
+
+        try installLaunchAgent()
     }
 
     static func openSystemSettings() {

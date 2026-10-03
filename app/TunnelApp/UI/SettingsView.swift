@@ -38,7 +38,7 @@ struct SettingsView: View {
                     Text(guidance)
                         .foregroundStyle(.secondary)
                 } else {
-                    Text("两个选项可以独立使用；只有条件完整时才会启动 Tunnel。")
+                    Text("登录时只出现菜单栏，不打开主窗口。两个选项可以独立使用；只有条件完整时才会启动 Tunnel。")
                         .foregroundStyle(.secondary)
                 }
             }

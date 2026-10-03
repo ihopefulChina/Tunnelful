@@ -2,6 +2,15 @@ import SwiftUI
 
 struct LogsView: View {
     @EnvironmentObject private var process: TunnelProcessController
+
+    var body: some View {
+        LogsPane(buffer: process.logBuffer, onClear: process.clearLogs)
+    }
+}
+
+private struct LogsPane: View {
+    @ObservedObject var buffer: TunnelLogBuffer
+    let onClear: () -> Void
     @State private var searchText = ""
     @State private var stream: StreamFilter = .all
     @State private var isConfirmingClear = false
@@ -16,7 +25,7 @@ struct LogsView: View {
     }
 
     private var filteredLogs: [LogEntry] {
-        process.logs.filter { entry in
+        buffer.entries.filter { entry in
             let streamMatches: Bool
             switch stream {
             case .all: streamMatches = true
@@ -96,7 +105,7 @@ struct LogsView: View {
                 } label: {
                     Label("清空", systemImage: "trash")
                 }
-                .disabled(process.logs.isEmpty)
+                .disabled(buffer.entries.isEmpty)
                 .help("清空本窗口中的日志")
                 .confirmationDialog(
                     "清空全部日志？",
@@ -104,7 +113,7 @@ struct LogsView: View {
                     titleVisibility: .visible
                 ) {
                     Button("清空日志", role: .destructive) {
-                        process.clearLogs()
+                        onClear()
                     }
                     Button("取消", role: .cancel) {}
                 } message: {
@@ -122,11 +131,11 @@ struct LogsView: View {
     }
 
     private var emptyTitle: String {
-        process.logs.isEmpty ? "暂无日志" : "没有匹配的日志"
+        buffer.entries.isEmpty ? "暂无日志" : "没有匹配的日志"
     }
 
     private var emptyMessage: String {
-        process.logs.isEmpty
+        buffer.entries.isEmpty
             ? "启动 Tunnel 后，这里会实时显示已脱敏的进程输出。"
             : "请调整搜索或来源筛选。"
     }

@@ -215,6 +215,25 @@ struct EdgeLogInterpreter: Equatable, Sendable {
 }
 
 @MainActor
+final class TunnelLogBuffer: ObservableObject {
+    static let displayLimit = 2_000
+
+    @Published private(set) var entries: [LogEntry] = []
+
+    func append(_ newEntries: [LogEntry]) {
+        guard !newEntries.isEmpty else { return }
+        entries.append(contentsOf: newEntries)
+        if entries.count > Self.displayLimit {
+            entries.removeFirst(entries.count - Self.displayLimit)
+        }
+    }
+
+    func removeAll() {
+        entries.removeAll(keepingCapacity: true)
+    }
+}
+
+@MainActor
 final class TunnelProcessController: ObservableObject {
     @Published private(set) var processState: ManagedProcessState = .stopped
     @Published private(set) var managedTunnelName: String?
@@ -222,7 +241,8 @@ final class TunnelProcessController: ObservableObject {
     @Published private(set) var edgeDiagnostic: String?
     @Published private(set) var suggestsHTTP2Protocol = false
     @Published private(set) var suggestsQUICProtocol = false
-    @Published private(set) var logs: [LogEntry] = []
+    let logBuffer = TunnelLogBuffer()
+    var logs: [LogEntry] { logBuffer.entries }
     private var edgeInterpreter = EdgeLogInterpreter()
 
     private struct LaunchRequest {
@@ -388,7 +408,7 @@ final class TunnelProcessController: ObservableObject {
     }
 
     func clearLogs() {
-        logs.removeAll(keepingCapacity: true)
+        logBuffer.removeAll()
     }
 
     func shutdown(completion: @escaping () -> Void) {
@@ -410,11 +430,13 @@ final class TunnelProcessController: ObservableObject {
         killWorkItem?.cancel()
         ownedProcess.terminate()
         let item = DispatchWorkItem { [weak self, weak ownedProcess] in
-            guard let self,
-                  let ownedProcess,
-                  self.process === ownedProcess,
-                  ownedProcess.isRunning else { return }
-            ProcessLifetimeSupervisor.killSupervisedProcessTree(ownedProcess.processIdentifier)
+            Task { @MainActor in
+                guard let self,
+                      let ownedProcess,
+                      self.process === ownedProcess,
+                      ownedProcess.isRunning else { return }
+                ProcessLifetimeSupervisor.killSupervisedProcessTree(ownedProcess.processIdentifier)
+            }
         }
         killWorkItem = item
         DispatchQueue.main.asyncAfter(deadline: .now() + terminationGracePeriod, execute: item)
@@ -469,13 +491,18 @@ final class TunnelProcessController: ObservableObject {
     }
 
     private func consume(_ completeLines: [String], stream: LogEntry.Stream) {
+        var added: [LogEntry] = []
+        added.reserveCapacity(completeLines.count)
+        var latestEdge: EdgeConnectionState?
+        let timestamp = Date()
         for rawLine in completeLines where !rawLine.isEmpty {
             let message = redactor.redact(rawLine)
-            logs.append(LogEntry(timestamp: Date(), stream: stream, message: message))
-            applyEdgeInterpretation(edgeInterpreter.consume(message))
+            added.append(LogEntry(timestamp: timestamp, stream: stream, message: message))
+            latestEdge = edgeInterpreter.consume(message)
         }
-        if logs.count > 2_000 {
-            logs.removeFirst(logs.count - 2_000)
+        logBuffer.append(added)
+        if let latestEdge {
+            applyEdgeInterpretation(latestEdge)
         }
     }
 
@@ -488,10 +515,21 @@ final class TunnelProcessController: ObservableObject {
     }
 
     private func applyEdgeInterpretation(_ state: EdgeConnectionState) {
-        edgeState = state
-        edgeDiagnostic = edgeInterpreter.diagnostic
-        suggestsHTTP2Protocol = edgeInterpreter.suggestsHTTP2Protocol
-        suggestsQUICProtocol = edgeInterpreter.suggestsQUICProtocol
+        let diagnostic = edgeInterpreter.diagnostic
+        let http2 = edgeInterpreter.suggestsHTTP2Protocol
+        let quic = edgeInterpreter.suggestsQUICProtocol
+        if edgeState != state {
+            edgeState = state
+        }
+        if edgeDiagnostic != diagnostic {
+            edgeDiagnostic = diagnostic
+        }
+        if suggestsHTTP2Protocol != http2 {
+            suggestsHTTP2Protocol = http2
+        }
+        if suggestsQUICProtocol != quic {
+            suggestsQUICProtocol = quic
+        }
     }
 
     private static func argumentsForceHTTP2(_ arguments: [String]) -> Bool {
@@ -517,7 +555,7 @@ final class TunnelProcessController: ObservableObject {
     }
 
     private func appendAppLog(_ message: String) {
-        logs.append(LogEntry(timestamp: Date(), stream: .app, message: message))
+        logBuffer.append([LogEntry(timestamp: Date(), stream: .app, message: message)])
     }
 
     private func launchPendingRestartIfNeeded() {

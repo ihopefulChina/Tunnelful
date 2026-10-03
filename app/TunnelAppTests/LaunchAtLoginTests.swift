@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import ServiceManagement
 import XCTest
@@ -53,13 +54,149 @@ final class LaunchAtLoginTests: XCTestCase {
         let plist = try XCTUnwrap(object as? [String: Any])
 
         XCTAssertEqual(plist["Label"] as? String, LaunchAgentLoginItem.label)
-        XCTAssertEqual(plist["ProgramArguments"] as? [String], ["/usr/bin/open", bundleURL.path])
+        XCTAssertEqual(
+            plist["ProgramArguments"] as? [String],
+            [
+                "/usr/bin/open",
+                "-g",
+                bundleURL.path,
+                "--args",
+                AppLaunchContext.launchedAtLoginArgument
+            ]
+        )
         XCTAssertEqual(plist["RunAtLoad"] as? Bool, true)
         XCTAssertEqual(
             plist["AssociatedBundleIdentifiers"] as? [String],
             [AppIdentity.bundleIdentifier]
         )
         XCTAssertFalse(String(data: data, encoding: .utf8)?.contains("/Users/") == true)
+    }
+
+    func testLoginLaunchDetectionReadsCommandLineArgument() {
+        XCTAssertTrue(
+            AppLaunchContext.isLaunchedAtLogin(
+                arguments: ["/Applications/Tunnelful.app/Contents/MacOS/Tunnelful", "--launched-at-login"],
+                appleEvent: nil
+            )
+        )
+        XCTAssertFalse(
+            AppLaunchContext.isLaunchedAtLogin(
+                arguments: ["/Applications/Tunnelful.app/Contents/MacOS/Tunnelful"],
+                appleEvent: nil
+            )
+        )
+    }
+
+    func testLoginLaunchDetectionReadsAppleEventPropData() {
+        let event = NSAppleEventDescriptor(
+            eventClass: AEEventClass(kCoreEventClass),
+            eventID: AppLaunchContext.openApplicationEventID,
+            targetDescriptor: nil,
+            returnID: AEReturnID(kAutoGenerateReturnID),
+            transactionID: AETransactionID(kAnyTransactionID)
+        )
+        event.setParam(
+            NSAppleEventDescriptor(enumCode: AppLaunchContext.launchedAsLogInItemKeyword),
+            forKeyword: AppLaunchContext.propDataKeyword
+        )
+
+        XCTAssertTrue(
+            AppLaunchContext.isLaunchedAtLogin(
+                arguments: ["/Applications/Tunnelful.app/Contents/MacOS/Tunnelful"],
+                appleEvent: event
+            )
+        )
+    }
+
+    func testLoginLaunchDetectionReadsDirectLoginItemKeyword() {
+        let event = NSAppleEventDescriptor(
+            eventClass: AEEventClass(kCoreEventClass),
+            eventID: AppLaunchContext.openApplicationEventID,
+            targetDescriptor: nil,
+            returnID: AEReturnID(kAutoGenerateReturnID),
+            transactionID: AETransactionID(kAnyTransactionID)
+        )
+        event.setParam(
+            NSAppleEventDescriptor(boolean: true),
+            forKeyword: AppLaunchContext.launchedAsLogInItemKeyword
+        )
+
+        XCTAssertTrue(
+            AppLaunchContext.isLaunchedAtLogin(
+                arguments: ["/Applications/Tunnelful.app/Contents/MacOS/Tunnelful"],
+                appleEvent: event
+            )
+        )
+        XCTAssertFalse(
+            AppLaunchContext.isLaunchedAtLogin(
+                arguments: ["/Applications/Tunnelful.app/Contents/MacOS/Tunnelful"],
+                appleEvent: NSAppleEventDescriptor(
+                    eventClass: AEEventClass(kCoreEventClass),
+                    eventID: AppLaunchContext.openApplicationEventID,
+                    targetDescriptor: nil,
+                    returnID: AEReturnID(kAutoGenerateReturnID),
+                    transactionID: AETransactionID(kAnyTransactionID)
+                )
+            )
+        )
+    }
+
+    func testLoginLaunchDetectionTreatsBareLaunchdSpawnAsLoginItem() {
+        let arguments = ["/Applications/Tunnelful.app/Contents/MacOS/Tunnelful"]
+        XCTAssertTrue(
+            AppLaunchContext.isLaunchedAtLogin(
+                arguments: arguments,
+                appleEvent: nil,
+                loginItemIsEnabled: true,
+                includeUndecoratedHeuristic: true
+            )
+        )
+        XCTAssertFalse(
+            AppLaunchContext.isLaunchedAtLogin(
+                arguments: arguments,
+                appleEvent: nil,
+                loginItemIsEnabled: true
+            )
+        )
+        XCTAssertFalse(
+            AppLaunchContext.isLaunchedAtLogin(
+                arguments: arguments,
+                appleEvent: nil,
+                loginItemIsEnabled: false,
+                includeUndecoratedHeuristic: true
+            )
+        )
+        XCTAssertFalse(
+            AppLaunchContext.isLaunchedAtLogin(
+                arguments: arguments,
+                appleEvent: nil,
+                environment: ["OS_ACTIVITY_DT_MODE": "disable"],
+                loginItemIsEnabled: true,
+                includeUndecoratedHeuristic: true
+            )
+        )
+        XCTAssertFalse(
+            AppLaunchContext.isLaunchedAtLogin(
+                arguments: arguments,
+                appleEvent: NSAppleEventDescriptor(
+                    eventClass: AEEventClass(kCoreEventClass),
+                    eventID: AppLaunchContext.openApplicationEventID,
+                    targetDescriptor: nil,
+                    returnID: AEReturnID(kAutoGenerateReturnID),
+                    transactionID: AETransactionID(kAnyTransactionID)
+                ),
+                loginItemIsEnabled: true,
+                includeUndecoratedHeuristic: true
+            )
+        )
+    }
+
+    func testLoginLauncherProcessNamesAreSpecific() {
+        XCTAssertTrue(AppLaunchContext.isLoginLauncherProcessName("loginwindow"))
+        XCTAssertTrue(AppLaunchContext.isLoginLauncherProcessName("backgroundtaskmanagementd"))
+        XCTAssertFalse(AppLaunchContext.isLoginLauncherProcessName("Finder"))
+        XCTAssertFalse(AppLaunchContext.isLoginLauncherProcessName("open"))
+        XCTAssertFalse(AppLaunchContext.isLoginLauncherProcessName("Dock"))
     }
 
     func testManagerTreatsApplicationBundleWithUnknownServiceAsDisabled() {
@@ -323,7 +460,10 @@ final class LaunchAtLoginTests: XCTestCase {
         let data = try Data(contentsOf: plistURL)
         let object = try PropertyListSerialization.propertyList(from: data, options: [], format: nil)
         let plist = try XCTUnwrap(object as? [String: Any])
-        XCTAssertEqual(plist["ProgramArguments"] as? [String], ["/usr/bin/open", bundleURL.path])
+        XCTAssertEqual(
+            plist["ProgramArguments"] as? [String],
+            LaunchAgentLoginItem.programArguments(opening: bundleURL)
+        )
 
         try manager.setEnabled(false)
         XCTAssertEqual(manager.currentState(), .disabled)
@@ -583,6 +723,78 @@ final class LaunchAtLoginTests: XCTestCase {
         let plistURL = home
             .appendingPathComponent("Library/LaunchAgents/\(LaunchAgentLoginItem.label).plist")
         XCTAssertFalse(FileManager.default.fileExists(atPath: plistURL.path))
+    }
+
+    func testRefreshRewritesStaleLaunchAgentProgramArguments() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tunnelful-login-refresh-\(UUID().uuidString)", isDirectory: true)
+        let home = root.appendingPathComponent("home", isDirectory: true)
+        let plistURL = home
+            .appendingPathComponent("Library/LaunchAgents/\(LaunchAgentLoginItem.label).plist")
+        try FileManager.default.createDirectory(
+            at: plistURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        let bundleURL = URL(fileURLWithPath: "/Applications/Tunnelful.app")
+        let stale: [String: Any] = [
+            "Label": LaunchAgentLoginItem.label,
+            "ProgramArguments": ["/usr/bin/open", bundleURL.path],
+            "RunAtLoad": true
+        ]
+        try PropertyListSerialization.data(fromPropertyList: stale, format: .xml, options: 0)
+            .write(to: plistURL)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let manager = SystemLaunchAtLoginManager(
+            bundleURL: bundleURL,
+            homeDirectory: home,
+            serviceStatus: { .notFound },
+            registerService: {},
+            unregisterService: {},
+            legacyPlistStatus: { _ in .notFound },
+            runLaunchctl: { _ in 0 }
+        )
+
+        try manager.refreshLaunchAgentProgramArgumentsIfNeeded()
+        let data = try Data(contentsOf: plistURL)
+        let object = try PropertyListSerialization.propertyList(from: data, options: [], format: nil)
+        let plist = try XCTUnwrap(object as? [String: Any])
+        XCTAssertEqual(
+            plist["ProgramArguments"] as? [String],
+            LaunchAgentLoginItem.programArguments(opening: bundleURL)
+        )
+    }
+
+    func testRefreshLeavesCurrentLaunchAgentArgumentsUnchanged() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tunnelful-login-refresh-current-\(UUID().uuidString)", isDirectory: true)
+        let home = root.appendingPathComponent("home", isDirectory: true)
+        let plistURL = home
+            .appendingPathComponent("Library/LaunchAgents/\(LaunchAgentLoginItem.label).plist")
+        try FileManager.default.createDirectory(
+            at: plistURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        let bundleURL = URL(fileURLWithPath: "/Applications/Tunnelful.app")
+        try LaunchAgentLoginItem.propertyListData(opening: bundleURL).write(to: plistURL)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let launchctlCalls = LockingBox(0)
+        let manager = SystemLaunchAtLoginManager(
+            bundleURL: bundleURL,
+            homeDirectory: home,
+            serviceStatus: { .notFound },
+            registerService: {},
+            unregisterService: {},
+            legacyPlistStatus: { _ in .enabled },
+            runLaunchctl: { _ in
+                launchctlCalls.value += 1
+                return 0
+            }
+        )
+
+        try manager.refreshLaunchAgentProgramArgumentsIfNeeded()
+        XCTAssertEqual(launchctlCalls.value, 0)
     }
 
     func testEnvironmentInspectorUsesSpecificLaunchGuidance() {

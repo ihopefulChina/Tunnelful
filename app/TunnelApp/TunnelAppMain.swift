@@ -97,8 +97,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var isAwaitingProcessShutdown = false
     var terminationRiskConfirmationOverride: ((TerminationRisks) -> Bool)?
     private var didStartBootstrap = false
+    private var ignoresReopenUntil: Date?
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        // currentAppleEvent is still the launch event here; a missing event plus an
+        // enabled login item usually means SMAppService started the process directly.
+        evaluateLaunchContext(includeUndecoratedHeuristic: true)
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(windowDidChangeOcclusionState(_:)),
+            name: NSWindow.didChangeOcclusionStateNotification,
+            object: nil
+        )
+        if AppLaunchContext.suppressMainWindow {
+            AppLaunchContext.hidePresentedAppWindows()
+        }
+    }
+
+    func application(_ app: NSApplication, shouldRestoreApplicationState coder: NSCoder) -> Bool {
+        evaluateLaunchContext()
+        return !AppLaunchContext.suppressMainWindow
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        evaluateLaunchContext()
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(windowDidBecomeKey(_:)),
@@ -111,18 +133,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             name: NSWindow.willCloseNotification,
             object: nil
         )
-        // A SwiftUI Window can become key before these observers are installed.
-        // Promote the LSUIElement app on first launch so its visible main window
-        // gets the normal active title bar, Dock icon, and system menu.
-        ApplicationActivation.showSystemMenu()
+        if AppLaunchContext.suppressMainWindow {
+            ignoresReopenUntil = Date().addingTimeInterval(1.5)
+            AppLaunchContext.hidePresentedAppWindows()
+            DispatchQueue.main.async {
+                AppLaunchContext.hidePresentedAppWindows()
+            }
+        } else {
+            // A SwiftUI Window can become key before these observers are installed.
+            // Promote the LSUIElement app on first launch so its visible main window
+            // gets the normal active title bar, Dock icon, and system menu.
+            ApplicationActivation.showSystemMenu()
+        }
         startBootstrapIfNeeded()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if let ignoresReopenUntil, Date() < ignoresReopenUntil {
+            return false
+        }
+        AppLaunchContext.allowMainWindowPresentation()
         ApplicationActivation.showSystemMenu()
-        if let window = sender.windows.first(where: { window in
-            (window.isVisible || window.isMiniaturized) && window.canBecomeKey
-        }) {
+        if let window = AppLaunchContext.existingMainWindow(in: sender.windows) {
             window.deminiaturize(nil)
             window.makeKeyAndOrderFront(nil)
             return true
@@ -135,8 +167,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return true
     }
 
+    @objc private func windowDidChangeOcclusionState(_ notification: Notification) {
+        guard AppLaunchContext.suppressMainWindow,
+              let window = notification.object as? NSWindow,
+              window.occlusionState.contains(.visible),
+              AppLaunchContext.isMainWindow(window) else { return }
+        AppLaunchContext.hidePresentedAppWindows()
+    }
+
     @objc private func windowDidBecomeKey(_ notification: Notification) {
         guard let window = notification.object as? NSWindow, window.canBecomeKey else { return }
+        if AppLaunchContext.suppressMainWindow {
+            if AppLaunchContext.isMainWindow(window) {
+                AppLaunchContext.hidePresentedAppWindows()
+            }
+            return
+        }
         if NativeWindowAppearance.isMainWindow(window) {
             NativeWindowAppearance.apply(to: window)
         }
@@ -254,11 +300,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         didStartBootstrap = true
         Task { await model.bootstrap() }
     }
+
+    private func evaluateLaunchContext(includeUndecoratedHeuristic: Bool = false) {
+        AppLaunchContext.evaluateCurrentLaunch(
+            loginItemIsEnabled: model?.launchAtLoginState.isRequested == true,
+            includeUndecoratedHeuristic: includeUndecoratedHeuristic
+        )
+    }
 }
 
 @MainActor
 enum ApplicationActivation {
     static func openWindow(_ action: () -> Void) {
+        AppLaunchContext.allowMainWindowPresentation()
         showSystemMenu()
         action()
         DispatchQueue.main.async {
@@ -308,6 +362,14 @@ struct TunnelAppMain: App {
             } catch {
                 launchAgentMigrationError =
                     "旧版登录项仍被保留，自动迁移未完成：\(error.localizedDescription)"
+            }
+            do {
+                try launchAtLoginManager.refreshLaunchAgentProgramArgumentsIfNeeded()
+            } catch {
+                if launchAgentMigrationError == nil {
+                    launchAgentMigrationError =
+                        "登录项启动参数未能更新：\(error.localizedDescription)"
+                }
             }
         }
         let appModel = AppModel(

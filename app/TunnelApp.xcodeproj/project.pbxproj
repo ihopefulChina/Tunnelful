@@ -43,6 +43,7 @@
 		010000000000000000000023 /* ProcessLifetimeSupervisor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 020000000000000000000027 /* ProcessLifetimeSupervisor.swift */; };
 		010000000000000000000024 /* ProcessPipeReader.swift in Sources */ = {isa = PBXBuildFile; fileRef = 020000000000000000000028 /* ProcessPipeReader.swift */; };
 		010000000000000000000025 /* ProcessCoordination.swift in Sources */ = {isa = PBXBuildFile; fileRef = 020000000000000000000029 /* ProcessCoordination.swift */; };
+		010000000000000000000026 /* AppLaunchContext.swift in Sources */ = {isa = PBXBuildFile; fileRef = 02000000000000000000002B /* AppLaunchContext.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -97,6 +98,7 @@
 		020000000000000000000028 /* ProcessPipeReader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProcessPipeReader.swift; sourceTree = "<group>"; };
 		020000000000000000000029 /* ProcessCoordination.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProcessCoordination.swift; sourceTree = "<group>"; };
 		02000000000000000000002A /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		02000000000000000000002B /* AppLaunchContext.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppLaunchContext.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -133,6 +135,7 @@
 			children = (
 				020000000000000000000001 /* Models.swift */,
 				02000000000000000000001D /* AppUpdater.swift */,
+				02000000000000000000002B /* AppLaunchContext.swift */,
 				020000000000000000000020 /* LaunchAtLoginManager.swift */,
 				020000000000000000000021 /* EnvironmentInspector.swift */,
 				020000000000000000000022 /* CloudflaredLoginController.swift */,
@@ -293,7 +296,7 @@
 				01000000000000000000001D, 01000000000000000000001E,
 				01000000000000000000001F, 010000000000000000000020,
 				010000000000000000000023, 010000000000000000000024,
-				010000000000000000000025,
+				010000000000000000000025, 010000000000000000000026,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

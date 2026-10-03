@@ -88,6 +88,10 @@ struct RootView: View {
             TunnelfulWindowActions.openMainWindow = {
                 model.openMainWindow(openWindow: openWindow)
             }
+            if AppLaunchContext.suppressMainWindow {
+                AppLaunchContext.hidePresentedAppWindows()
+                return
+            }
             ApplicationActivation.showSystemMenu()
             consumeRequestedSection(model.requestedSection)
         }

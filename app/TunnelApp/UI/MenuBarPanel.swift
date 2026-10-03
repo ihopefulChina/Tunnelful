@@ -40,9 +40,6 @@ struct MenuBarPanel: View {
             Divider()
 
             Button {
-                TunnelfulWindowActions.openMainWindow = {
-                    model.openMainWindow(openWindow: openWindow)
-                }
                 model.openMainWindow(openWindow: openWindow)
             } label: {
                 Label("打开 \(AppIdentity.displayName)", systemImage: "macwindow")
@@ -123,6 +120,11 @@ struct MenuBarPanel: View {
                 Label("退出 \(AppIdentity.displayName)", systemImage: "power")
             }
             .keyboardShortcut("q")
+        }
+        .onAppear {
+            TunnelfulWindowActions.openMainWindow = {
+                model.openMainWindow(openWindow: openWindow)
+            }
         }
     }
 
