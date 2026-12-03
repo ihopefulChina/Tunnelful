@@ -134,7 +134,8 @@ struct MenuBarPanel: View {
     }
 
     private var canRestartTunnel: Bool {
-        model.installation != nil && hasActiveProcess && restartTunnelName != nil
+        model.installation != nil && hasActiveProcess && !model.isRoutingDNS && !model.isApplyingConfiguration
+            && restartTunnelName.map(model.canRestartTunnel(named:)) == true
     }
 
     private var restartTunnelName: String? {

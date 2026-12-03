@@ -11,12 +11,14 @@ declare global {
 export type SiteTheme = 'system' | 'light' | 'dark';
 
 const storageKey = 'tunnelful-theme';
+let sessionTheme: SiteTheme | undefined;
 
 function isTheme(value: string | null): value is SiteTheme {
   return value === 'system' || value === 'light' || value === 'dark';
 }
 
 export function readStoredTheme(): SiteTheme {
+  if (sessionTheme !== undefined) return sessionTheme;
   try {
     const stored = window.localStorage.getItem(storageKey);
     return isTheme(stored) ? stored : 'system';
@@ -25,16 +27,10 @@ export function readStoredTheme(): SiteTheme {
   }
 }
 
-function resolvedThemeColor(theme: SiteTheme) {
-  const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-  const isDark = theme === 'dark' || (theme === 'system' && prefersDark);
-  return isDark ? '#181816' : '#f8f8f5';
-}
-
 function syncThemeColor(theme: SiteTheme) {
-  const color = resolvedThemeColor(theme);
-  document.querySelectorAll('meta[name="theme-color"]').forEach((meta) => {
-    meta.setAttribute('content', color);
+  document.querySelectorAll<HTMLMetaElement>('meta[name="theme-color"]').forEach((meta) => {
+    const dark = theme === 'dark' || (theme === 'system' && meta.media.includes('dark'));
+    meta.content = dark ? '#181816' : '#f8f8f5';
   });
 }
 
@@ -66,9 +62,10 @@ function nextTheme(theme: SiteTheme): SiteTheme {
 }
 
 function subscribeTheme(onChange: () => void) {
-  const onStorage = () => {
+  const onStorage = (event: StorageEvent) => {
+    if (event.key !== storageKey && event.key !== null) return;
+    sessionTheme = undefined;
     applyTheme(readStoredTheme());
-    onChange();
   };
   window.addEventListener('storage', onStorage);
   window.addEventListener('tunnelful-theme', onChange);
@@ -89,8 +86,9 @@ export default function ThemeToggle() {
     const next = nextTheme(theme);
     try {
       window.localStorage.setItem(storageKey, next);
+      sessionTheme = undefined;
     } catch {
-      // Ignore private-mode storage failures; the session theme still applies.
+      sessionTheme = next;
     }
     applyTheme(next);
   };

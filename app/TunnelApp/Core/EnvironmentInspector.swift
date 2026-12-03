@@ -19,6 +19,7 @@ struct EnvironmentReport: Equatable, Sendable {
     let items: [EnvironmentCheckItem]
     let hasCertificate: Bool
     let hasTunnelCredentials: Bool
+    let needsCustomCertificate: Bool
 
     var blockingIssueCount: Int {
         items.filter { $0.state == .actionRequired }.count
@@ -49,14 +50,18 @@ struct EnvironmentInspector: @unchecked Sendable {
         installation: CloudflaredInstallation?,
         configDocument: CloudflaredConfigDocument?,
         tunnelState: TunnelDiscoveryState,
+        resolvedTunnelID: UUID? = nil,
         launchAtLoginState: LaunchAtLoginState,
         startTunnelOnLaunch: Bool,
         processEnvironment: [String: String] = ProcessInfo.processInfo.environment
     ) -> EnvironmentReport {
-        let certificate = firstValidCertificate(in: certificateCandidates)
-        let hasInvalidCertificate = certificate == nil && certificateCandidates.contains(where: itemExists(at:))
-        let credentialsURL = resolvedCredentialsURL(for: configDocument)
-        let credentials = credentialsURL.flatMap(fileSnapshot(at:))
+        let explicitCertificate = configDocument?.resolvePath(configDocument?.originCertificate, home: homeDirectory)
+        let candidates = explicitCertificate.map { [$0] } ?? certificateCandidates
+        let customLocation = explicitCertificate.map { $0.standardizedFileURL != certificateCandidates[0].standardizedFileURL } ?? false
+        let certificate = firstValidCertificate(in: candidates)
+        let hasInvalidCertificate = certificate == nil && candidates.contains(where: itemExists(at:))
+        let credentialsURL = resolvedCredentialsURL(for: configDocument, resolvedTunnelID: resolvedTunnelID)
+        let credentials = credentialsURL.flatMap { fileSnapshot(at: $0.resolvingSymlinksInPath()) }
         let hasCredentials = credentials?.isUsable == true
 
         var items: [EnvironmentCheckItem] = [
@@ -135,7 +140,7 @@ struct EnvironmentInspector: @unchecked Sendable {
             items.append(EnvironmentCheckItem(
                 id: "tunnel-credentials",
                 title: "Tunnel 凭据",
-                detail: "当前配置没有 credentials-file；运行命名 Tunnel 前需要补充。",
+                detail: "未在默认目录找到对应的 Tunnel 凭据。请检查 Tunnel UUID 或设置 credentials-file。",
                 state: .actionRequired
             ))
         }
@@ -148,6 +153,11 @@ struct EnvironmentInspector: @unchecked Sendable {
                     ? "已发现 cert.pem；仅在创建 Tunnel、查看账户列表或配置 DNS 时使用。"
                     : "已发现 cert.pem，但文件权限可能过宽；请先检查后再执行账户操作。",
                 state: certificate.permissionsArePrivate ? .ready : .attention
+            ))
+        } else if customLocation {
+            items.append(EnvironmentCheckItem(
+                id: "account-certificate", title: "Cloudflare 账户凭据",
+                detail: "配置指定的 origincert 缺失或无效。请检查此账户的证书路径后重新检查。", state: .attention
             ))
         } else if hasInvalidCertificate {
             items.append(EnvironmentCheckItem(
@@ -210,7 +220,8 @@ struct EnvironmentInspector: @unchecked Sendable {
         return EnvironmentReport(
             items: items,
             hasCertificate: certificate != nil,
-            hasTunnelCredentials: hasCredentials
+            hasTunnelCredentials: hasCredentials,
+            needsCustomCertificate: certificate == nil && customLocation
         )
     }
 
@@ -252,9 +263,13 @@ struct EnvironmentInspector: @unchecked Sendable {
         return backupURL
     }
 
-    private var certificateCandidates: [URL] {
+    private var certificateCandidates: [URL] { Self.certificateCandidates(home: homeDirectory) }
+
+    static func certificateCandidates(home homeDirectory: URL) -> [URL] {
         [
             homeDirectory.appendingPathComponent(".cloudflared/cert.pem"),
+            homeDirectory.appendingPathComponent(".cloudflare-warp/cert.pem"),
+            homeDirectory.appendingPathComponent("cloudflare-warp/cert.pem"),
             URL(fileURLWithPath: "/etc/cloudflared/cert.pem"),
             URL(fileURLWithPath: "/usr/local/etc/cloudflared/cert.pem")
         ]
@@ -293,31 +308,18 @@ struct EnvironmentInspector: @unchecked Sendable {
         }
     }
 
-    private func resolvedCredentialsURL(for document: CloudflaredConfigDocument?) -> URL? {
-        guard let rawValue = document?.credentialsFile?
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-              !rawValue.isEmpty else {
-            return nil
+    private func resolvedCredentialsURL(for document: CloudflaredConfigDocument?, resolvedTunnelID: UUID?) -> URL? {
+        guard let document else { return nil }
+        if let explicit = document.resolvePath(document.credentialsFile, home: homeDirectory) { return explicit }
+        guard let tunnel = document.tunnel.flatMap(UUID.init(uuidString:)) ?? resolvedTunnelID else { return nil }
+        var directories: [URL] = []
+        if let certificate = document.resolvePath(document.originCertificate, home: homeDirectory),
+           Self.existingFile(at: certificate, using: fileManager) {
+            directories.append(certificate.deletingLastPathComponent())
         }
-
-        let expanded = rawValue
-            .replacingOccurrences(of: "${HOME}", with: homeDirectory.path)
-            .replacingOccurrences(of: "$HOME", with: homeDirectory.path)
-        if expanded == "~" {
-            return homeDirectory
-        }
-        if expanded.hasPrefix("~/") {
-            return homeDirectory.appendingPathComponent(String(expanded.dropFirst(2))).standardizedFileURL
-        }
-        if expanded.hasPrefix("/") {
-            return URL(fileURLWithPath: expanded).standardizedFileURL
-        }
-        guard let sourceURL = document?.sourceURL else { return nil }
-        return sourceURL.deletingLastPathComponent().appendingPathComponent(expanded).standardizedFileURL
-    }
-
-    private func firstUsableFile(in urls: [URL]) -> FileSnapshot? {
-        urls.lazy.compactMap(fileSnapshot(at:)).first(where: \.isUsable)
+        directories += certificateCandidates.map { $0.deletingLastPathComponent() }
+        return directories.map { $0.appendingPathComponent(tunnel.uuidString.lowercased() + ".json") }
+            .first { Self.existingFile(at: $0, using: fileManager) }
     }
 
     private func firstValidCertificate(in urls: [URL]) -> FileSnapshot? {
@@ -348,28 +350,58 @@ struct EnvironmentInspector: @unchecked Sendable {
 
     private static func isValidOriginCertificate(_ data: Data) -> Bool {
         guard let contents = String(data: data, encoding: .utf8) else { return false }
-        let beginMarker = "-----BEGIN ARGO TUNNEL TOKEN-----"
-        let endMarker = "-----END ARGO TUNNEL TOKEN-----"
-        guard let beginRange = contents.range(of: beginMarker),
-              let endRange = contents.range(
-                of: endMarker,
-                range: beginRange.upperBound..<contents.endIndex
-              ),
-              contents.range(of: beginMarker, range: endRange.upperBound..<contents.endIndex) == nil else {
-            return false
-        }
+        var blockType: String?
+        var encoded = ""
+        var readingHeaders = false
+        var foundToken = false
 
-        let encoded = contents[beginRange.upperBound..<endRange.lowerBound]
-            .filter { !$0.isWhitespace }
-        guard !encoded.isEmpty,
-              let payload = Data(base64Encoded: String(encoded)),
-              let object = try? JSONSerialization.jsonObject(with: payload) as? [String: Any],
-              let zoneID = object["zoneID"] as? String,
-              let apiToken = object["apiToken"] as? String else {
-            return false
+        for line in contents.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
+            var marker = line
+            while marker.last == " " || marker.last == "\t" { marker.removeLast() }
+            if marker.hasPrefix("-----BEGIN "), marker.hasSuffix("-----"), marker.count > 16 {
+                blockType = String(marker.dropFirst(11).dropLast(5))
+                encoded = ""
+                readingHeaders = true
+                continue
+            }
+            guard let type = blockType else { continue }
+            if marker == "-----END \(type)-----" {
+                blockType = nil
+                guard let payload = Data(base64Encoded: encoded) else { continue }
+                switch type {
+                case "CERTIFICATE", "PRIVATE KEY":
+                    continue
+                case "ARGO TUNNEL TOKEN":
+                    guard !foundToken, hasAccountToken(payload) else { return false }
+                    foundToken = true
+                default:
+                    return false
+                }
+            } else if readingHeaders && line.contains(":") {
+                continue
+            } else {
+                readingHeaders = false
+                encoded.append(contentsOf: line.filter { $0 != " " && $0 != "\t" })
+            }
         }
-        return !zoneID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && !apiToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return foundToken
+    }
+
+    private static func hasAccountToken(_ payload: Data) -> Bool {
+        guard let object = try? JSONSerialization.jsonObject(with: payload) as? [String: Any] else { return false }
+        var fields: [String: String] = [:]
+        for (key, value) in object {
+            let name = key.lowercased()
+            guard ["accountid", "zoneid", "apitoken", "endpoint"].contains(name), !(value is NSNull) else { continue }
+            guard let text = value as? String else { return false }
+            fields[name] = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return ["accountid", "zoneid", "apitoken"].allSatisfy { fields[$0]?.isEmpty == false }
+    }
+
+    static func existingFile(at url: URL, using fileManager: FileManager = .default) -> Bool {
+        var directory: ObjCBool = false
+        return fileManager.fileExists(atPath: url.path, isDirectory: &directory) && !directory.boolValue
     }
 
     private func itemExists(at url: URL) -> Bool {

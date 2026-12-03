@@ -237,18 +237,24 @@ final class TunnelLogBuffer: ObservableObject {
 final class TunnelProcessController: ObservableObject {
     @Published private(set) var processState: ManagedProcessState = .stopped
     @Published private(set) var managedTunnelName: String?
+    private(set) var managedTunnelID: UUID?
+    private(set) var managedAccountContext: TunnelAccountContext?
     @Published private(set) var edgeState: EdgeConnectionState = .unknown
     @Published private(set) var edgeDiagnostic: String?
     @Published private(set) var suggestsHTTP2Protocol = false
     @Published private(set) var suggestsQUICProtocol = false
     let logBuffer = TunnelLogBuffer()
     var logs: [LogEntry] { logBuffer.entries }
+    private(set) var registrationLogsVisible = true
     private var edgeInterpreter = EdgeLogInterpreter()
 
     private struct LaunchRequest {
         let executableURL: URL
         let arguments: [String]
         let tunnelName: String?
+        let tunnelID: UUID?
+        let registrationLogsVisible: Bool
+        let validate: @MainActor () throws -> Void
     }
 
     private let redactor: any LogRedacting
@@ -272,7 +278,9 @@ final class TunnelProcessController: ObservableObject {
     func start(
         executableURL: URL,
         arguments: [String],
-        tunnelName: String? = nil
+        tunnelName: String? = nil,
+        tunnelID: UUID? = nil,
+        registrationLogsVisible: Bool = true
     ) async throws {
         guard !isShuttingDown else { throw CloudflaredError.commandCancelled }
         guard process == nil else { throw CloudflaredError.processAlreadyRunning }
@@ -312,8 +320,11 @@ final class TunnelProcessController: ObservableObject {
         newProcess.standardError = standardError
 
         managedTunnelName = tunnelName?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        managedTunnelID = tunnelID ?? managedTunnelName.flatMap(UUID.init(uuidString:))
+        managedAccountContext = TunnelAccountContext(arguments: arguments)
         processState = .starting
-        resetEdgeObservation(to: .connecting)
+        self.registrationLogsVisible = registrationLogsVisible
+        resetEdgeObservation(to: registrationLogsVisible ? .connecting : .unknown)
         edgeInterpreter.noteForcedHTTP2(Self.argumentsForceHTTP2(arguments))
         appendAppLog(Self.launchDescription(for: arguments))
 
@@ -334,6 +345,8 @@ final class TunnelProcessController: ObservableObject {
 
         do {
             try newProcess.run()
+            process = newProcess
+            runLock = acquiredLock
             if let statusURL = launch.statusURL {
                 defer { try? FileManager.default.removeItem(at: statusURL) }
                 if case let .failed(message) = await ProcessLifetimeSupervisor.waitForChildStatus(at: statusURL) {
@@ -344,8 +357,6 @@ final class TunnelProcessController: ObservableObject {
                     throw CloudflaredError.processCouldNotStart(message)
                 }
             }
-            process = newProcess
-            runLock = acquiredLock
             processState = .running(pid: newProcess.processIdentifier)
             startReading(
                 outputReader,
@@ -372,7 +383,17 @@ final class TunnelProcessController: ObservableObject {
             try? standardError.fileHandleForWriting.close()
             processState = .failed(exitCode: -1)
             managedTunnelName = nil
+            managedAccountContext = nil
+            managedTunnelID = nil
+            process = nil
             runLock = nil
+            expectedTerminationPID = nil
+            killWorkItem?.cancel()
+            killWorkItem = nil
+            let onShutdown = shutdownCompletion
+            shutdownCompletion = nil
+            onShutdown?()
+            launchPendingRestartIfNeeded()
             resetEdgeObservation(to: .unknown)
             if let existing = error as? CloudflaredError {
                 throw existing
@@ -391,17 +412,24 @@ final class TunnelProcessController: ObservableObject {
     func restart(
         executableURL: URL,
         arguments: [String],
-        tunnelName: String? = nil
+        tunnelName: String? = nil,
+        tunnelID: UUID? = nil,
+        registrationLogsVisible: Bool = true,
+        validate: @escaping @MainActor () throws -> Void = {}
     ) async throws {
         guard !isShuttingDown else { throw CloudflaredError.commandCancelled }
+        try validate()
         guard let process else {
-            try await start(executableURL: executableURL, arguments: arguments, tunnelName: tunnelName)
+            try await start(executableURL: executableURL, arguments: arguments, tunnelName: tunnelName, tunnelID: tunnelID, registrationLogsVisible: registrationLogsVisible)
             return
         }
         pendingRestart = LaunchRequest(
             executableURL: executableURL,
             arguments: arguments,
-            tunnelName: tunnelName?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            tunnelName: tunnelName?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+            tunnelID: tunnelID,
+            registrationLogsVisible: registrationLogsVisible,
+            validate: validate
         )
         appendAppLog("已请求重启，正在等待当前进程停止。")
         requestTermination(of: process)
@@ -428,7 +456,7 @@ final class TunnelProcessController: ObservableObject {
     private func requestTermination(of ownedProcess: Process) {
         expectedTerminationPID = ownedProcess.processIdentifier
         killWorkItem?.cancel()
-        ownedProcess.terminate()
+        if ownedProcess.isRunning { ownedProcess.terminate() }
         let item = DispatchWorkItem { [weak self, weak ownedProcess] in
             Task { @MainActor in
                 guard let self,
@@ -475,6 +503,8 @@ final class TunnelProcessController: ObservableObject {
         process = nil
         runLock = nil
         managedTunnelName = nil
+        managedAccountContext = nil
+        managedTunnelID = nil
         resetEdgeObservation(to: .unknown)
         if terminationStatus == 0 || wasExpectedTermination {
             processState = .stopped
@@ -514,7 +544,8 @@ final class TunnelProcessController: ObservableObject {
         suggestsQUICProtocol = false
     }
 
-    private func applyEdgeInterpretation(_ state: EdgeConnectionState) {
+    private func applyEdgeInterpretation(_ observed: EdgeConnectionState) {
+        let state = observed == .connecting && !registrationLogsVisible ? .unknown : observed
         let diagnostic = edgeInterpreter.diagnostic
         let http2 = edgeInterpreter.suggestsHTTP2Protocol
         let quic = edgeInterpreter.suggestsQUICProtocol
@@ -562,11 +593,15 @@ final class TunnelProcessController: ObservableObject {
         guard let request = pendingRestart else { return }
         pendingRestart = nil
         Task { @MainActor in
+            guard !self.isShuttingDown, self.process == nil else { return }
             do {
+                try request.validate()
                 try await self.start(
                     executableURL: request.executableURL,
                     arguments: request.arguments,
-                    tunnelName: request.tunnelName
+                    tunnelName: request.tunnelName,
+                    tunnelID: request.tunnelID,
+                    registrationLogsVisible: request.registrationLogsVisible
                 )
             } catch {
                 self.processState = .failed(exitCode: -1)

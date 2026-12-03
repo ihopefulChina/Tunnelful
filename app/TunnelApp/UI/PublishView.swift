@@ -34,29 +34,9 @@ struct PublishView: View {
         .onAppear {
             model.ensurePublishDraft()
         }
-        .onChange(of: model.configDocument) { _, _ in
-            if !model.publishDraftMatchesPendingPlanAndSavedConfiguration(
-                tunnelName: tunnelName,
-                hostname: hostname,
-                service: service,
-                path: path
-            ) {
-                model.resetPublishDraftFromConfiguration()
-            }
-        }
         .onChange(of: model.availableTunnels) { _, _ in
             normalizeTunnelSelection()
         }
-        .onChange(of: model.publishDraft.tunnelName) { _, _ in
-            invalidatePublishPlanForCurrentDraft(resetOrigin: false)
-        }
-        .onChange(of: model.publishDraft.hostname) { _, _ in
-            invalidatePublishPlanForCurrentDraft(resetOrigin: false)
-        }
-        .onChange(of: model.publishDraft.service) { _, _ in
-            invalidatePublishPlanForCurrentDraft()
-        }
-        .onChange(of: model.publishDraft.path) { _, _ in invalidatePublishPlanForCurrentDraft(resetOrigin: false) }
         .animation(AppMotion.content(reduceMotion), value: model.lastValidationMessage)
         .animation(AppMotion.content(reduceMotion), value: model.lastDNSRouteMessage)
         .animation(AppMotion.content(reduceMotion), value: model.pendingDNSPlan?.displayCommand)
@@ -72,11 +52,11 @@ struct PublishView: View {
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.secondary)
                 if model.availableTunnels.isEmpty {
-                    TextField("Tunnel 名称", text: $model.publishDraft.tunnelName, prompt: Text("dev"))
+                    TextField("Tunnel 名称", text: draftBinding(\.tunnelName), prompt: Text("dev"))
                         .textFieldStyle(.roundedBorder)
                         .accessibilityHint(visibleTunnelError ?? "输入要发布的命名 Tunnel")
                 } else {
-                    Picker("Tunnel", selection: $model.publishDraft.tunnelName) {
+                    Picker("Tunnel", selection: draftBinding(\.tunnelName)) {
                         if !model.availableTunnels.contains(where: {
                             $0.matchesSelection(tunnelName)
                         }), !tunnelName.isEmpty {
@@ -95,7 +75,7 @@ struct PublishView: View {
             }
             FieldErrorText(message: visibleTunnelError)
         }
-        .disabled(model.isRoutingDNS)
+        .disabled(model.isRoutingDNS || model.isApplyingConfiguration)
     }
 
     private var routeSection: some View {
@@ -106,7 +86,7 @@ struct PublishView: View {
             VStack(alignment: .leading, spacing: 10) {
                 labeledField(
                     title: "域名",
-                    text: $model.publishDraft.hostname,
+                    text: draftBinding(\.hostname),
                     prompt: "preview.example.com",
                     error: visibleHostnameError,
                     contentType: .URL
@@ -114,7 +94,7 @@ struct PublishView: View {
 
                 labeledField(
                     title: "本地源站",
-                    text: $model.publishDraft.service,
+                    text: draftBinding(\.service),
                     prompt: "http://127.0.0.1:3000",
                     error: visibleServiceError,
                     helper: "支持 HTTP/HTTPS、unix: 路径或 http_status。只有 HTTP(S) 可以预检。",
@@ -123,7 +103,7 @@ struct PublishView: View {
 
                 labeledField(
                     title: "路径匹配",
-                    text: $model.publishDraft.path,
+                    text: draftBinding(\.path),
                     prompt: "^/api/.*",
                     helper: "可选。留空表示匹配该域名下的所有路径。"
                 )
@@ -152,7 +132,7 @@ struct PublishView: View {
                     .foregroundStyle(.secondary)
             }
         }
-        .disabled(model.isRoutingDNS)
+        .disabled(model.isRoutingDNS || model.isApplyingConfiguration)
     }
 
     private var applySection: some View {
@@ -205,7 +185,7 @@ struct PublishView: View {
 
                     if model.isManagedConnectorActive {
                         Button("重新启动 Tunnel") { model.restartTunnel(named: tunnelName) }
-                            .disabled(model.isRoutingDNS || model.isApplyingConfiguration)
+                            .disabled(!model.canRestartTunnel(named: tunnelName) || model.isRoutingDNS || model.isApplyingConfiguration)
                             .help("使用当前命名 Tunnel 重新启动托管进程")
                     } else {
                         Button("启动 Tunnel") { model.startTunnel(named: tunnelName) }
@@ -234,7 +214,7 @@ struct PublishView: View {
                                 isBusy: model.isRoutingDNS
                             )
                         }
-                        .disabled(model.isRoutingDNS)
+                        .disabled(model.isRoutingDNS || model.isApplyingConfiguration)
                         .help("再次确认后才会在 Cloudflare 账户中创建 DNS CNAME 记录")
 
                         Spacer(minLength: 0)
@@ -334,7 +314,7 @@ struct PublishView: View {
     }
 
     private var routePlan: DNSRoutePlan {
-        DNSRoutePlan(tunnelName: tunnelName, hostname: hostname)
+        model.publishDNSPreview(tunnelName: tunnelName, hostname: hostname)
     }
 
     private var hostnameError: String? {
@@ -352,8 +332,7 @@ struct PublishView: View {
         let value = tunnelName.trimmingCharacters(in: .whitespacesAndNewlines)
         if value.isEmpty { return nil }
         if value.hasPrefix("-") { return "Tunnel 名称不能以连字符开头。" }
-        if let knownTunnel = model.tunnels.first(where: { $0.matchesSelection(value) }),
-           !knownTunnel.isAvailable {
+        if model.isKnownDeletedTunnel(value) {
             return "这个 Tunnel 已删除，请改选一个可用 Tunnel。"
         }
         if model.configDocument != nil, !model.configurationSupportsTunnelSelection(value) {
@@ -410,8 +389,12 @@ struct PublishView: View {
         return "校验后写入本地 Ingress，并立刻请你确认 DNS 路由"
     }
 
-    private func resetDefaultsFromCurrentConfiguration() {
-        model.resetPublishDraftFromConfiguration()
+    private func draftBinding(_ field: WritableKeyPath<PublishDraft, String>) -> Binding<String> {
+        Binding(get: { model.publishDraft[keyPath: field] }, set: { value in
+            guard model.publishDraft[keyPath: field] != value else { return }
+            model.publishDraft[keyPath: field] = value
+            invalidatePublishPlanForCurrentDraft(resetOrigin: field == \.service)
+        })
     }
 
     private func invalidatePublishPlanForCurrentDraft(resetOrigin: Bool = true) {
@@ -426,10 +409,7 @@ struct PublishView: View {
 
     private func normalizeTunnelSelection() {
         let value = model.publishDraft.tunnelName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let matchesDeletedTunnel = model.tunnels.contains {
-            !$0.isAvailable && $0.matchesSelection(value)
-        }
-        if value.isEmpty || matchesDeletedTunnel {
+        if value.isEmpty || model.isKnownDeletedTunnel(value) {
             model.publishDraft.tunnelName = model.preferredTunnelName ?? ""
         }
     }

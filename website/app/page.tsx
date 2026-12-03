@@ -33,7 +33,7 @@ const features = [
     label: '发布',
     title: '本地配置与远端 DNS，边界分明。',
     description:
-      '源站检查只对应当前地址，Tunnel 与专属凭据必须匹配；保存 Ingress 后立刻确认 DNS，必要时再重启或启动 Tunnel。命令显式禁止覆盖同名记录。',
+      '保存 Ingress 后可逐条确认 DNS。应用会再次核对当前配置和 Tunnel，凭据或目标变化时需要重新确认。',
   },
   {
     label: '状态',

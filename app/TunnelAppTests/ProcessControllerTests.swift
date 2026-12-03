@@ -68,6 +68,22 @@ final class ProcessControllerTests: XCTestCase {
         XCTAssertNil(controller.managedTunnelName)
     }
 
+    func testQuietLogsDoNotReportConnectingIndefinitely() async throws {
+        let document = try CloudflaredConfigParser().parse(contents: "loglevel: warn\ningress:\n- service: http_status:404")
+        let controller = TunnelProcessController()
+        try await controller.start(executableURL: URL(fileURLWithPath: "/bin/sh"),
+                                   arguments: ["-c", "echo 'unrelated warning'; exec /bin/sleep 5"],
+                                   registrationLogsVisible: document.registrationLogsVisible)
+        for _ in 0..<100 where !controller.logs.contains(where: { $0.message.contains("unrelated warning") }) {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(controller.logs.contains(where: { $0.message.contains("unrelated warning") }))
+        XCTAssertEqual(controller.edgeState, .unknown)
+        await withCheckedContinuation { continuation in
+            controller.shutdown { continuation.resume() }
+        }
+    }
+
     func testUnexpectedSignalIsReportedAsFailure() async throws {
         let controller = TunnelProcessController()
         try await controller.start(

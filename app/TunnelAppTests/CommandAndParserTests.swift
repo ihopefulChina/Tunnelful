@@ -454,6 +454,69 @@ final class CommandAndParserTests: XCTestCase {
         XCTAssertFalse(allDetails.contains(root.path))
     }
 
+    func testLegacyCertificateAndImplicitUUIDCredentials() throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let directory = home.appendingPathComponent(".cloudflared")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let cert = directory.appendingPathComponent("cert.pem")
+        try makeOriginCertificate(accountID: nil).write(to: cert)
+        let inspector = EnvironmentInspector(homeDirectory: home)
+        XCTAssertFalse(inspector.hasUsableCertificate())
+        let backup = try XCTUnwrap(inspector.backupInvalidUserCertificateIfNeeded())
+        XCTAssertEqual(try Data(contentsOf: backup), try makeOriginCertificate(accountID: nil))
+        let id = UUID().uuidString.lowercased()
+        let legacyDirectory = home.appendingPathComponent(".cloudflare-warp")
+        try FileManager.default.createDirectory(at: legacyDirectory, withIntermediateDirectories: false)
+        try Data("sample".utf8).write(to: legacyDirectory.appendingPathComponent(id + ".json"))
+        let document = CloudflaredConfigDocument(sourceURL: home.appendingPathComponent("manual.yml"), tunnel: id,
+                                                ingress: [IngressRule(service: "http_status:404")])
+        let report = inspector.inspect(installation: nil, configDocument: document, tunnelState: .notChecked,
+                                       launchAtLoginState: .disabled, startTunnelOnLaunch: false)
+        XCTAssertTrue(report.hasTunnelCredentials)
+        XCTAssertEqual(document.resolvePath("relative.json"), home.appendingPathComponent("relative.json").standardizedFileURL)
+    }
+
+    func testLegacyConfigurationDiscoveryAndNamedImplicitCredentials() throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let directory = home.appendingPathComponent(".cloudflare-warp")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let config = directory.appendingPathComponent("config.yml")
+        let id = UUID()
+        try FileManager.default.createDirectory(
+            at: home.appendingPathComponent(".cloudflared").appendingPathComponent(id.uuidString.lowercased() + ".json"),
+            withIntermediateDirectories: true
+        )
+        try Data("tunnel: named\ningress:\n- service: http_status:404".utf8).write(to: config)
+        try Data("sample".utf8).write(to: directory.appendingPathComponent(id.uuidString.lowercased() + ".json"))
+        XCTAssertEqual(ConfigurationLocator(homeDirectory: home, systemDirectories: []).discover(), [config])
+        let report = EnvironmentInspector(homeDirectory: home).inspect(
+            installation: nil, configDocument: try CloudflaredConfigurationStore().load(from: config),
+            tunnelState: .loaded(count: 1), resolvedTunnelID: id, launchAtLoginState: .disabled, startTunnelOnLaunch: false)
+        XCTAssertTrue(report.hasTunnelCredentials)
+    }
+
+    func testOriginCertificateRecognizesPEMBlocksAndTokenFieldSpelling() throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let directory = home.appendingPathComponent(".cloudflared")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let cert = directory.appendingPathComponent("cert.pem")
+        let inspector = EnvironmentInspector(homeDirectory: home)
+        func block(_ name: String, _ payload: String) -> String {
+            "-----BEGIN \(name)-----\n\(Data(payload.utf8).base64EncodedString())\n-----END \(name)-----\n"
+        }
+        let token = block("ARGO TUNNEL TOKEN", #"{"AccountID":"a","ZoneID":"z","APIToKen":"t"}"#)
+        try Data((block("CERTIFICATE", "legacy") + token).utf8).write(to: cert)
+        XCTAssertTrue(inspector.hasUsableCertificate())
+        let canonical = String(decoding: try makeOriginCertificate(), as: UTF8.self)
+        for invalid in [canonical + block("OTHER", "unknown"), "inline " + canonical, token + token] {
+            try Data(invalid.utf8).write(to: cert)
+            XCTAssertFalse(inspector.hasUsableCertificate())
+        }
+    }
+
     func testEnvironmentInspectorReportsInheritedProxyVariables() {
         let report = EnvironmentInspector().inspect(
             installation: nil,
@@ -604,6 +667,35 @@ final class CommandAndParserTests: XCTestCase {
         }
         XCTAssertEqual(controller.state, .cancelled)
         XCTAssertNil(controller.progressMessage)
+    }
+
+    @MainActor
+    func testLoginIsOwnedAndCanBeCancelledBeforeWatchdogAcknowledges() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let status = directory.appendingPathComponent("watchdog.status")
+        let sleep = URL(fileURLWithPath: "/bin/sleep")
+        var launches = 0
+        let controller = CloudflaredLoginController(inspector: EnvironmentInspector(homeDirectory: directory),
+                                                   terminationGracePeriod: 0.1) { _, _, environment in
+            launches += 1
+            return SupervisedProcessInvocation(executableURL: sleep, arguments: ["10"], environment: environment, statusURL: status)
+        }
+        let first = Task { await controller.start(executableURL: sleep) { XCTFail("unexpected login") } }
+        for _ in 0..<100 where launches == 0 { try await Task.sleep(nanoseconds: 5_000_000) }
+        XCTAssertTrue(controller.isRunning)
+        XCTAssertEqual(controller.state, .running)
+        let second = Task { await controller.start(executableURL: sleep) { XCTFail("duplicate login") } }
+        await Task.yield()
+        let stopped = expectation(description: "login shutdown completed")
+        controller.shutdown { stopped.fulfill() }
+        try Data("ok\n".utf8).write(to: status, options: .atomic)
+        await first.value
+        await second.value
+        await fulfillment(of: [stopped], timeout: 3)
+        XCTAssertEqual(launches, 1)
+        XCTAssertEqual(controller.state, .cancelled)
     }
 
     @MainActor
@@ -1109,13 +1201,12 @@ private final class LoginCompletionRecorder {
 
 private func makeOriginCertificate(
     zoneID: String = "zone-id",
+    accountID: String? = "account-id",
     apiToken: String = "api-token"
 ) throws -> Data {
-    let payload = try JSONSerialization.data(withJSONObject: [
-        "zoneID": zoneID,
-        "accountID": "account-id",
-        "apiToken": apiToken
-    ])
+    var fields = ["zoneID": zoneID, "apiToken": apiToken]
+    fields["accountID"] = accountID
+    let payload = try JSONSerialization.data(withJSONObject: fields, options: .sortedKeys)
     let encoded = payload.base64EncodedString(options: .lineLength64Characters)
     return Data(
         "-----BEGIN ARGO TUNNEL TOKEN-----\n\(encoded)\n-----END ARGO TUNNEL TOKEN-----\n".utf8

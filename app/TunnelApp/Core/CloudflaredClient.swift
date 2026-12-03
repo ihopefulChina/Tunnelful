@@ -15,10 +15,10 @@ struct CloudflaredClient: Sendable {
         self.listParser = listParser
     }
 
-    func listTunnels() async throws -> [CloudflaredTunnel] {
+    func listTunnels(accountArguments: [String] = []) async throws -> [CloudflaredTunnel] {
         let result = try await runner.run(
             executableURL: installation.executableURL,
-            arguments: ["tunnel", "list", "--output", "json"]
+            arguments: ["tunnel"] + accountArguments + ["list", "--output", "json"]
         )
         let output = try result.requireSuccess().standardOutput
         return try listParser.parse(output)
@@ -44,10 +44,6 @@ struct CloudflaredClient: Sendable {
         return SensitiveLogRedactor.shared.redact(output).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    func dnsRoutePlan(tunnelName: String, hostname: String) -> DNSRoutePlan {
-        DNSRoutePlan(tunnelName: tunnelName, hostname: hostname)
-    }
-
     func routeDNS(_ plan: DNSRoutePlan) async throws -> String {
         let result = try await runner.run(
             executableURL: installation.executableURL,
@@ -61,12 +57,16 @@ struct CloudflaredClient: Sendable {
     func runArguments(
         tunnel: String,
         configURL: URL?,
+        credentialsURL: URL? = nil,
+        originCertificateURL: URL? = nil,
         transportProtocol: TunnelTransportProtocol = .auto
     ) -> [String] {
         var arguments = ["tunnel", "--protocol", transportProtocol.rawValue]
         if let configURL {
             arguments += ["--config", configURL.path]
         }
+        if let originCertificateURL { arguments += ["--origincert", originCertificateURL.path] }
+        if let credentialsURL { arguments += ["--credentials-file", credentialsURL.path] }
         arguments += ["run", tunnel]
         return arguments
     }

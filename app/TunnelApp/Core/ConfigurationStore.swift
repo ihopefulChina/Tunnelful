@@ -55,16 +55,15 @@ struct ConfigurationLocator: @unchecked Sendable {
     }
 
     func discover() -> [URL] {
-        var candidates = [
-            homeDirectory.appendingPathComponent(".cloudflared/config.yml"),
-            homeDirectory.appendingPathComponent(".cloudflared/config.yaml")
-        ]
-        candidates.append(contentsOf: systemDirectories.flatMap { directory in
+        let userDirectories = [".cloudflared", ".cloudflare-warp", "cloudflare-warp"].map {
+            homeDirectory.appendingPathComponent($0, isDirectory: true)
+        }
+        let candidates = (userDirectories + systemDirectories).flatMap { directory in
             [
                 directory.appendingPathComponent("config.yml"),
                 directory.appendingPathComponent("config.yaml")
             ]
-        })
+        }
         return candidates.filter { url in
             var isDirectory: ObjCBool = false
             return fileManager.fileExists(atPath: url.path, isDirectory: &isDirectory) && !isDirectory.boolValue
@@ -82,6 +81,7 @@ enum ConfigurationStoreError: LocalizedError, Equatable {
     case missingParentDirectory(URL)
     case symbolicLinkTargetUnavailable
     case fileChangedSinceLoad
+    case tunnelSelectionChanged
 
     var errorDescription: String? {
         switch self {
@@ -91,6 +91,8 @@ enum ConfigurationStoreError: LocalizedError, Equatable {
             return "配置文件夹不存在：\(url.path)"
         case .symbolicLinkTargetUnavailable:
             return "配置文件的符号链接目标不存在或不可用。请修复链接或重新选择配置文件。"
+        case .tunnelSelectionChanged:
+            return "Tunnel、配置或账户凭据已变化。请重新导入配置并确认 Tunnel。"
         case .fileChangedSinceLoad:
             return "配置文件已被其他应用修改。为避免覆盖新内容，保存已取消；请重新载入后再编辑。"
         }
@@ -497,17 +499,24 @@ struct CloudflaredConfigurationStore: @unchecked Sendable {
     ) throws -> URL? {
         guard hasExistingContents else { return nil }
 
-        let backupDirectory = sourceURL.deletingLastPathComponent()
-            .appendingPathComponent("backups", isDirectory: true)
-        try fileManager.createDirectory(
-            at: backupDirectory,
-            withIntermediateDirectories: true,
-            attributes: [.posixPermissions: NSNumber(value: 0o700)]
-        )
-        try fileManager.setAttributes(
-            [.posixPermissions: NSNumber(value: 0o700)],
-            ofItemAtPath: backupDirectory.path
-        )
+        // Keep using private backups directories created by earlier versions.
+        // Never chmod or deposit configuration files in someone else's shared directory.
+        let parent = sourceURL.deletingLastPathComponent()
+        var privateDirectory: URL?
+        for name in ["backups", ".tunnelful-backups"] {
+            let candidate = parent.appendingPathComponent(name, isDirectory: true)
+            if mkdir(candidate.path, 0o700) != 0, errno != EEXIST {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            var info = stat()
+            if lstat(candidate.path, &info) == 0, info.st_uid == getuid(),
+               info.st_mode & S_IFMT == S_IFDIR, info.st_mode & 0o077 == 0,
+               access(candidate.path, W_OK | X_OK) == 0 {
+                privateDirectory = candidate
+                break
+            }
+        }
+        guard let backupDirectory = privateDirectory else { throw CocoaError(.fileWriteNoPermission) }
 
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime]

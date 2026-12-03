@@ -79,7 +79,9 @@ struct ConfigurationEditorView: View {
     }
 
     private func rulesSection(_ document: CloudflaredConfigDocument) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let issues = Dictionary(grouping: document.validationIssues(), by: \.ruleID)
+        let globalIssues = issues[nil] ?? []
+        return VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
                 SectionHeader(title: "结构化规则")
                 Text("\(document.ingress.count) 条")
@@ -104,8 +106,8 @@ struct ConfigurationEditorView: View {
                 )
             } else {
                 VStack(spacing: 10) {
-                    ForEach(document.ingress) { rule in
-                        ruleEditor(rule, in: document)
+                    ForEach(Array(document.ingress.enumerated()), id: \.element.id) { index, rule in
+                        ruleEditor(rule, at: index, issues: issues[rule.id] ?? [], in: document)
                     }
                 }
                 .animation(AppMotion.content(reduceMotion), value: document.ingress.map(\.id))
@@ -123,10 +125,10 @@ struct ConfigurationEditorView: View {
 
     private func ruleEditor(
         _ rule: IngressRule,
+        at index: Int,
+        issues: [ConfigValidationIssue],
         in document: CloudflaredConfigDocument
     ) -> some View {
-        let index = document.ingress.firstIndex(where: { $0.id == rule.id }) ?? 0
-        let issues = issues(for: rule.id)
         let lastIndex = document.ingress.index(before: document.ingress.endIndex)
         let isProtectedFallback = rule.isCatchAll && index == lastIndex
 
@@ -150,7 +152,7 @@ struct ConfigurationEditorView: View {
                     systemImage: "arrow.up",
                     accessibilityLabel: "上移第 \(index + 1) 条规则",
                     helpText: "上移规则",
-                    disabled: editingIsDisabled || !canMoveRule(rule.id, by: -1)
+                    disabled: editingIsDisabled || !canMoveRule(in: document, at: index, by: -1)
                 ) {
                     moveRule(rule.id, by: -1)
                 }
@@ -159,7 +161,7 @@ struct ConfigurationEditorView: View {
                     systemImage: "arrow.down",
                     accessibilityLabel: "下移第 \(index + 1) 条规则",
                     helpText: "下移规则",
-                    disabled: editingIsDisabled || !canMoveRule(rule.id, by: 1)
+                    disabled: editingIsDisabled || !canMoveRule(in: document, at: index, by: 1)
                 ) {
                     moveRule(rule.id, by: 1)
                 }
@@ -176,7 +178,7 @@ struct ConfigurationEditorView: View {
             }
 
             HStack(alignment: .top, spacing: AppMetrics.rowSpacing) {
-                ruleFields(for: rule)
+                ruleFields(for: rule, at: index)
             }
 
             if isProtectedFallback {
@@ -202,25 +204,25 @@ struct ConfigurationEditorView: View {
     }
 
     @ViewBuilder
-    private func ruleFields(for rule: IngressRule) -> some View {
+    private func ruleFields(for rule: IngressRule, at index: Int) -> some View {
         ruleField(
             title: "hostname",
             prompt: "app.example.com",
-            text: optionalBinding(for: rule.id, keyPath: \.hostname)
+            text: optionalBinding(for: rule.id, at: index, keyPath: \.hostname)
         )
         .frame(maxWidth: .infinity)
 
         ruleField(
             title: "path（可选）",
             prompt: "^/api/.*",
-            text: optionalBinding(for: rule.id, keyPath: \.path)
+            text: optionalBinding(for: rule.id, at: index, keyPath: \.path)
         )
         .frame(maxWidth: .infinity)
 
         ruleField(
             title: "service",
             prompt: "http://127.0.0.1:3000",
-            text: serviceBinding(for: rule.id)
+            text: serviceBinding(for: rule.id, at: index)
         )
         .frame(maxWidth: .infinity)
     }
@@ -343,10 +345,6 @@ struct ConfigurationEditorView: View {
         draftDocument?.validationIssues() ?? []
     }
 
-    private var globalIssues: [ConfigValidationIssue] {
-        validationIssues.filter { $0.ruleID == nil }
-    }
-
     private var localErrors: [ConfigValidationIssue] {
         validationIssues.filter { $0.severity == .error }
     }
@@ -407,17 +405,19 @@ struct ConfigurationEditorView: View {
         return "运行 cloudflared 官方校验，通过后备份并保存"
     }
 
-    private func issues(for ruleID: UUID) -> [ConfigValidationIssue] {
-        validationIssues.filter { $0.ruleID == ruleID }
+    private func draftRule(_ ruleID: UUID, at index: Int) -> IngressRule? {
+        guard let rules = draftDocument?.ingress, rules.indices.contains(index),
+              rules[index].id == ruleID else { return nil }
+        return rules[index]
     }
 
     private func optionalBinding(
-        for ruleID: UUID,
+        for ruleID: UUID, at index: Int,
         keyPath: WritableKeyPath<IngressRule, String?>
     ) -> Binding<String> {
         Binding(
             get: {
-                draftDocument?.ingress.first(where: { $0.id == ruleID })?[keyPath: keyPath] ?? ""
+                draftRule(ruleID, at: index)?[keyPath: keyPath] ?? ""
             },
             set: { value in
                 updateRule(ruleID) { rule in
@@ -427,10 +427,10 @@ struct ConfigurationEditorView: View {
         )
     }
 
-    private func serviceBinding(for ruleID: UUID) -> Binding<String> {
+    private func serviceBinding(for ruleID: UUID, at index: Int) -> Binding<String> {
         Binding(
             get: {
-                draftDocument?.ingress.first(where: { $0.id == ruleID })?.service ?? ""
+                draftRule(ruleID, at: index)?.service ?? ""
             },
             set: { value in
                 updateRule(ruleID) { rule in
@@ -476,12 +476,7 @@ struct ConfigurationEditorView: View {
         draftDocument = document
     }
 
-    private func canMoveRule(_ ruleID: UUID, by offset: Int) -> Bool {
-        guard let document = draftDocument,
-              let index = document.ingress.firstIndex(where: { $0.id == ruleID }) else {
-            return false
-        }
-
+    private func canMoveRule(in document: CloudflaredConfigDocument, at index: Int, by offset: Int) -> Bool {
         let destination = index + offset
         guard document.ingress.indices.contains(destination) else { return false }
 
@@ -494,9 +489,9 @@ struct ConfigurationEditorView: View {
     }
 
     private func moveRule(_ ruleID: UUID, by offset: Int) {
-        guard canMoveRule(ruleID, by: offset),
-              var document = draftDocument,
-              let index = document.ingress.firstIndex(where: { $0.id == ruleID }) else {
+        guard var document = draftDocument,
+              let index = document.ingress.firstIndex(where: { $0.id == ruleID }),
+              canMoveRule(in: document, at: index, by: offset) else {
             return
         }
         document.ingress.swapAt(index, index + offset)

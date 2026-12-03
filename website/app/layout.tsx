@@ -43,7 +43,7 @@ export default function RootLayout({
         <script
           dangerouslySetInnerHTML={{
             __html:
-              "(function(){try{var t=localStorage.getItem('tunnelful-theme');if(t==='light'||t==='dark'){document.documentElement.setAttribute('data-theme',t);}var dark=t==='dark'||((!t||t==='system')&&window.matchMedia('(prefers-color-scheme: dark)').matches);document.querySelectorAll('meta[name=\"theme-color\"]').forEach(function(m){m.setAttribute('content',dark?'#181816':'#f8f8f5');});}catch(e){}})();",
+              "(function(){try{var t=localStorage.getItem('tunnelful-theme');if(t==='light'||t==='dark'){document.documentElement.setAttribute('data-theme',t);document.querySelectorAll('meta[name=\"theme-color\"]').forEach(function(m){m.content=t==='dark'?'#181816':'#f8f8f5';});}}catch(e){}})();",
           }}
         />
         <HashNavigation />

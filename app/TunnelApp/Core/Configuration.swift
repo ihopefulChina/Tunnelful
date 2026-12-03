@@ -6,6 +6,7 @@ struct IngressRule: Identifiable, Equatable, Sendable {
     var path: String?
     var service: String
     var preservedLines: [String]
+    fileprivate var fieldOffset = 2
     var hostnameComment: String?
     var pathComment: String?
     var serviceComment: String?
@@ -31,7 +32,8 @@ struct IngressRule: Identifiable, Equatable, Sendable {
     }
 
     var isCatchAll: Bool {
-        Self.normalized(hostname) == nil && Self.normalized(path) == nil
+        let host = Self.normalized(hostname)
+        return (host == nil || host == "*") && Self.normalized(path) == nil
     }
 
     private static func normalized(_ value: String?) -> String? {
@@ -58,6 +60,11 @@ struct CloudflaredConfigDocument: Equatable, Sendable {
     var sourceURL: URL?
     var tunnel: String?
     var credentialsFile: String?
+    var originCertificate: String?
+    var logLevel: String?
+    var registrationLogsVisible: Bool {
+        !["warn", "warning", "error", "fatal", "panic", "disabled"].contains(logLevel?.lowercased() ?? "info")
+    }
     var ingress: [IngressRule]
 
     fileprivate var prefixLines: [String]
@@ -67,6 +74,27 @@ struct CloudflaredConfigDocument: Equatable, Sendable {
     fileprivate var ingressRuleIndent: Int
     fileprivate var originalTunnel: String?
     var sourceSnapshot: ConfigurationSourceSnapshot?
+
+    func resolvePath(_ raw: String?, home: URL = FileManager.default.homeDirectoryForCurrentUser) -> URL? {
+        guard var path = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !path.isEmpty else { return nil }
+        for prefix in ["~/", "$HOME/", "${HOME}/"] where path.hasPrefix(prefix) {
+            path = home.appendingPathComponent(String(path.dropFirst(prefix.count))).path
+            break
+        }
+        if path.hasPrefix("/") { return URL(fileURLWithPath: path).standardizedFileURL }
+        return sourceURL?.deletingLastPathComponent().appendingPathComponent(path).standardizedFileURL
+    }
+
+    var accountContext: TunnelAccountContext {
+        TunnelAccountContext(arguments: accountArguments)
+    }
+
+    var accountArguments: [String] {
+        var arguments = sourceURL.map { ["--config", $0.path] } ?? []
+        if let certificate = resolvePath(originCertificate) { arguments += ["--origincert", certificate.path] }
+        if let credentials = resolvePath(credentialsFile) { arguments += ["--credentials-file", credentials.path] }
+        return arguments
+    }
 
     var primaryIngressRule: IngressRule? {
         ingress.first(where: { !$0.isCatchAll })
@@ -106,25 +134,25 @@ struct CloudflaredConfigDocument: Equatable, Sendable {
         let cleanPath = path?.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanService = service.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        if let index = ingress.firstIndex(where: {
+        let existingIndex = ingress.firstIndex(where: {
             $0.hostname?.caseInsensitiveCompare(cleanHostname) == .orderedSame &&
             ($0.path ?? "") == (cleanPath ?? "")
-        }) {
-            ingress[index].hostname = cleanHostname
-            ingress[index].path = cleanPath?.isEmpty == true ? nil : cleanPath
-            ingress[index].service = cleanService
-            return
-        }
+        })
+        var rule = existingIndex.map { ingress.remove(at: $0) } ?? IngressRule(service: cleanService)
+        rule.hostname = cleanHostname
+        rule.path = cleanPath?.isEmpty == true ? nil : cleanPath
+        rule.service = cleanService
 
-        let newRule = IngressRule(
-            hostname: cleanHostname,
-            path: cleanPath?.isEmpty == true ? nil : cleanPath,
-            service: cleanService
-        )
-        if let catchAllIndex = ingress.firstIndex(where: \.isCatchAll) {
-            ingress.insert(newRule, at: catchAllIndex)
-        } else {
-            ingress.append(newRule)
+        let hostnameLower = cleanHostname.lowercased()
+        let firstBroaderRule = ingress.firstIndex { prior in
+            guard prior.path?.isEmpty != false || prior.path == rule.path else { return false }
+            guard let host = prior.hostname?.lowercased(), !host.isEmpty, host != "*" else { return true }
+            if host == hostnameLower { return prior.path?.isEmpty != false && rule.path != nil }
+            return host.hasPrefix("*.") && hostnameLower.hasSuffix(String(host.dropFirst()))
+        }
+        let insertion = min(existingIndex ?? ingress.endIndex, firstBroaderRule ?? ingress.endIndex)
+        ingress.insert(rule, at: insertion)
+        if !ingress.contains(where: \.isCatchAll) {
             ingress.append(IngressRule(service: "http_status:404"))
         }
     }
@@ -195,219 +223,8 @@ enum ConfigParsingError: LocalizedError, Equatable {
     }
 }
 
-private enum YAMLTopLevelScalarLine {
-    static func rawValue(for key: String, in line: String) -> String? {
-        guard line.first?.isWhitespace != true else { return nil }
-
-        for spelling in [key, "'\(key)'", "\"\(key)\""] where line.hasPrefix(spelling) {
-            let remainder = line.dropFirst(spelling.count)
-            let colon = remainder.drop(while: { $0 == " " || $0 == "\t" })
-            guard colon.first == ":" else { continue }
-            return String(colon.dropFirst())
-        }
-        return nil
-    }
-
-    static func matches(_ key: String, in line: String) -> Bool {
-        rawValue(for: key, in: line) != nil
-    }
-}
-
-struct CloudflaredConfigParser: Sendable {
-    func parse(contents: String, sourceURL: URL? = nil) throws -> CloudflaredConfigDocument {
-        let normalizedContents = contents
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .replacingOccurrences(of: "\r", with: "\n")
-        var lines = normalizedContents.components(separatedBy: "\n")
-        if lines.last == "" { lines.removeLast() }
-
-        if lines.contains(where: { line in
-            line.prefix(while: { $0 == " " || $0 == "\t" }).contains("\t")
-        }) {
-            throw ConfigParsingError.malformedIngress("配置使用了 Tab 缩进；请改用空格后再导入，以免保存时破坏结构。")
-        }
-
-        guard let ingressIndex = lines.firstIndex(where: { line in
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            return leadingWhitespaceCount(line) == 0 &&
-                (trimmed == "ingress:" || trimmed.hasPrefix("ingress: #"))
-        }) else {
-            throw ConfigParsingError.missingIngress
-        }
-
-        let ingressIndent = leadingWhitespaceCount(lines[ingressIndex])
-        var endIndex = lines.endIndex
-        if ingressIndex + 1 < lines.endIndex {
-            for index in (ingressIndex + 1)..<lines.endIndex {
-                let trimmed = lines[index].trimmingCharacters(in: .whitespaces)
-                if !trimmed.isEmpty,
-                   !trimmed.hasPrefix("#"),
-                   leadingWhitespaceCount(lines[index]) <= ingressIndent {
-                    endIndex = index
-                    break
-                }
-            }
-        }
-
-        let prefix = Array(lines[..<ingressIndex])
-        let body = Array(lines[(ingressIndex + 1)..<endIndex])
-        let suffix = endIndex < lines.endIndex ? Array(lines[endIndex...]) : []
-        let parsedBody = try parseIngressBody(body, parentIndent: ingressIndent)
-
-        return CloudflaredConfigDocument(
-            sourceURL: sourceURL,
-            tunnel: scalarValue(for: "tunnel", in: prefix + suffix),
-            credentialsFile: scalarValue(for: "credentials-file", in: prefix + suffix),
-            ingress: parsedBody.rules,
-            prefixLines: prefix,
-            suffixLines: suffix,
-            ingressLeadingLines: parsedBody.leadingLines,
-            ingressHeaderLine: lines[ingressIndex],
-            ingressRuleIndent: parsedBody.ruleIndent
-        )
-    }
-
-    private func parseIngressBody(
-        _ lines: [String],
-        parentIndent: Int
-    ) throws -> (rules: [IngressRule], leadingLines: [String], ruleIndent: Int) {
-        var rules: [IngressRule] = []
-        var leadingLines: [String] = []
-        var current: ParsedRule?
-        let ruleIndent = lines.compactMap { line -> Int? in
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            let indent = leadingWhitespaceCount(line)
-            guard indent > parentIndent, trimmed == "-" || trimmed.hasPrefix("- ") else { return nil }
-            return indent
-        }.min()
-
-        func finishCurrent(_ current: inout ParsedRule?, into rules: inout [IngressRule]) throws {
-            guard let value = current else { return }
-            guard let service = value.service, !service.isEmpty else {
-                throw ConfigParsingError.malformedIngress("每条规则都需要设置 service。")
-            }
-            rules.append(IngressRule(
-                hostname: value.hostname,
-                path: value.path,
-                service: service,
-                preservedLines: value.preservedLines,
-                hostnameComment: value.hostnameComment,
-                pathComment: value.pathComment,
-                serviceComment: value.serviceComment
-            ))
-            current = nil
-        }
-
-        for line in lines {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            let indent = leadingWhitespaceCount(line)
-            let isRuleStart = indent == ruleIndent && (trimmed == "-" || trimmed.hasPrefix("- "))
-
-            if isRuleStart {
-                try finishCurrent(&current, into: &rules)
-                current = ParsedRule(ruleIndent: indent)
-                let remainder = String(trimmed.dropFirst()).trimmingCharacters(in: .whitespaces)
-                if !remainder.isEmpty {
-                    guard remainder.hasPrefix("#") || isPlainMappingField(remainder) else {
-                        throw ConfigParsingError.malformedIngress(
-                            "规则首行只支持普通 key: value；暂不支持 YAML 锚点、别名、标签或流式写法。"
-                        )
-                    }
-                    // A list item's first field shares the `-` line. Unknown fields must
-                    // be preserved as fields of this map, not as a second list item when
-                    // the rule is serialized after the editable fields.
-                    let preservedFieldLine = String(repeating: " ", count: indent + 2) + remainder
-                    applyKnownField(remainder, originalLine: preservedFieldLine, to: &current!)
-                }
-                continue
-            }
-
-            guard var value = current else {
-                leadingLines.append(line)
-                continue
-            }
-
-            if indent == value.ruleIndent + 2 {
-                applyKnownField(trimmed, originalLine: line, to: &value)
-            } else {
-                value.preservedLines.append(line)
-            }
-            current = value
-        }
-        try finishCurrent(&current, into: &rules)
-        return (rules, leadingLines, ruleIndent ?? parentIndent + 2)
-    }
-
-    private func isPlainMappingField(_ field: String) -> Bool {
-        guard let colonIndex = field.firstIndex(of: ":") else { return false }
-        let key = field[..<colonIndex].trimmingCharacters(in: .whitespaces)
-        guard !key.isEmpty,
-              key == "<<" || key.unicodeScalars.allSatisfy({ scalar in
-                  (48...57).contains(scalar.value)
-                      || (65...90).contains(scalar.value)
-                      || (97...122).contains(scalar.value)
-                      || scalar.value == 45
-                      || scalar.value == 95
-              }) else {
-            return false
-        }
-
-        let valueStart = field.index(after: colonIndex)
-        return valueStart == field.endIndex || field[valueStart].isWhitespace
-    }
-
-    private struct ParsedRule {
-        let ruleIndent: Int
-        var hostname: String?
-        var path: String?
-        var service: String?
-        var preservedLines: [String] = []
-        var hostnameComment: String?
-        var pathComment: String?
-        var serviceComment: String?
-    }
-
-    private func applyKnownField(
-        _ field: String,
-        originalLine: String,
-        to rule: inout ParsedRule
-    ) {
-        if let value = parsedField("hostname", from: field) {
-            rule.hostname = value.value
-            rule.hostnameComment = value.trailingComment
-        } else if let value = parsedField("path", from: field) {
-            rule.path = value.value
-            rule.pathComment = value.trailingComment
-        } else if let value = parsedField("service", from: field) {
-            rule.service = value.value
-            rule.serviceComment = value.trailingComment
-        } else {
-            rule.preservedLines.append(originalLine)
-        }
-    }
-
-    private func scalarValue(for key: String, in lines: [String]) -> String? {
-        lines.lazy.compactMap { line -> String? in
-            guard let rawValue = YAMLTopLevelScalarLine.rawValue(for: key, in: line) else {
-                return nil
-            }
-            return decodeScalar(splitTrailingComment(rawValue).value)
-        }.first
-    }
-
-    private struct ParsedField {
-        let value: String
-        let trailingComment: String?
-    }
-
-    private func parsedField(_ key: String, from field: String) -> ParsedField? {
-        guard field.hasPrefix("\(key):") else { return nil }
-        let raw = String(field.dropFirst(key.count + 1)).trimmingCharacters(in: .whitespaces)
-        let parts = splitTrailingComment(raw)
-        return ParsedField(value: decodeScalar(parts.value), trailingComment: parts.comment)
-    }
-
-    private func decodeScalar(_ raw: String) -> String {
+private enum YAMLScalar {
+    static func decode(_ raw: String) -> String {
         let value = raw.trimmingCharacters(in: .whitespaces)
         if value.count >= 2, value.first == "'", value.last == "'" {
             return String(value.dropFirst().dropLast()).replacingOccurrences(of: "''", with: "'")
@@ -419,7 +236,7 @@ struct CloudflaredConfigParser: Sendable {
         return value
     }
 
-    private func decodeDoubleQuotedScalar(_ value: String) -> String {
+    private static func decodeDoubleQuotedScalar(_ value: String) -> String {
         var result = ""
         var index = value.startIndex
 
@@ -490,6 +307,271 @@ struct CloudflaredConfigParser: Sendable {
         }
 
         return result
+    }
+}
+
+private enum YAMLTopLevelScalarLine {
+    static func rawValue(for key: String, in line: String) -> String? {
+        guard line.first?.isWhitespace != true else { return nil }
+
+        guard let colon = line.firstIndex(of: ":") else { return nil }
+        let spelling = line[..<colon].trimmingCharacters(in: .whitespaces)
+        guard YAMLScalar.decode(spelling) == key else { return nil }
+        let value = line[line.index(after: colon)...]
+        guard value.isEmpty || value.first?.isWhitespace == true else { return nil }
+        return String(value)
+    }
+
+    static func matches(_ key: String, in line: String) -> Bool {
+        rawValue(for: key, in: line) != nil
+    }
+}
+
+struct CloudflaredConfigParser: Sendable {
+    func parse(contents: String, sourceURL: URL? = nil) throws -> CloudflaredConfigDocument {
+        let normalizedContents = contents
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        var lines = normalizedContents.components(separatedBy: "\n")
+        if lines.last == "" { lines.removeLast() }
+
+        if lines.contains(where: { line in
+            line.prefix(while: { $0 == " " || $0 == "\t" }).contains("\t")
+        }) {
+            throw ConfigParsingError.malformedIngress("配置使用了 Tab 缩进；请改用空格后再导入，以免保存时破坏结构。")
+        }
+
+        var hasDocument = false
+        var endedDocument = false
+        var ingressHeader: Int?
+        for (index, line) in lines.enumerated() where line.first?.isWhitespace != true {
+            let content = splitTrailingComment(line).value.trimmingCharacters(in: .whitespaces)
+            if content.isEmpty || content.hasPrefix("%") { continue }
+            if endedDocument || (content == "---" && hasDocument) {
+                throw ConfigParsingError.malformedIngress("配置包含多个 YAML 文档。请将要编辑的 Tunnel 单独保存为一份配置。")
+            }
+            hasDocument = true
+            if content == "..." { endedDocument = true }
+            if YAMLTopLevelScalarLine.matches("<<", in: line) {
+                throw ConfigParsingError.malformedIngress("顶层配置使用了 YAML 合并键，请展开字段后再导入。")
+            }
+            if let raw = YAMLTopLevelScalarLine.rawValue(for: "ingress", in: line) {
+                guard ingressHeader == nil, splitTrailingComment(raw).value.trimmingCharacters(in: .whitespaces).isEmpty else {
+                    throw ConfigParsingError.malformedIngress("需要一个使用块列表的 ingress 字段。")
+                }
+                ingressHeader = index
+            }
+        }
+        guard let ingressIndex = ingressHeader else { throw ConfigParsingError.missingIngress }
+
+        let ingressIndent = leadingWhitespaceCount(lines[ingressIndex])
+        var endIndex = lines.endIndex
+        if ingressIndex + 1 < lines.endIndex {
+            for index in (ingressIndex + 1)..<lines.endIndex {
+                let trimmed = lines[index].trimmingCharacters(in: .whitespaces)
+                if !trimmed.isEmpty,
+                   !trimmed.hasPrefix("#"),
+                   leadingWhitespaceCount(lines[index]) <= ingressIndent,
+                   trimmed != "-", !trimmed.hasPrefix("- ") {
+                    endIndex = index
+                    break
+                }
+            }
+        }
+
+        let prefix = Array(lines[..<ingressIndex])
+        let body = Array(lines[(ingressIndex + 1)..<endIndex])
+        let suffix = endIndex < lines.endIndex ? Array(lines[endIndex...]) : []
+        let parsedBody = try parseIngressBody(body, parentIndent: ingressIndent)
+
+        var document = CloudflaredConfigDocument(
+            sourceURL: sourceURL,
+            tunnel: try scalarValue(for: "tunnel", in: prefix + suffix),
+            credentialsFile: try scalarValue(for: "credentials-file", in: prefix + suffix),
+            ingress: parsedBody.rules,
+            prefixLines: prefix,
+            suffixLines: suffix,
+            ingressLeadingLines: parsedBody.leadingLines,
+            ingressHeaderLine: lines[ingressIndex],
+            ingressRuleIndent: parsedBody.ruleIndent
+        )
+        document.originCertificate = try scalarValue(for: "origincert", in: prefix + suffix)
+        document.logLevel = try scalarValue(for: "loglevel", in: prefix + suffix)
+        return document
+    }
+
+    private func parseIngressBody(
+        _ lines: [String],
+        parentIndent: Int
+    ) throws -> (rules: [IngressRule], leadingLines: [String], ruleIndent: Int) {
+        var rules: [IngressRule] = []
+        var leadingLines: [String] = []
+        var current: ParsedRule?
+        let ruleIndent = lines.compactMap { line -> Int? in
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            let indent = leadingWhitespaceCount(line)
+            guard indent >= parentIndent, trimmed == "-" || trimmed.hasPrefix("- ") else { return nil }
+            return indent
+        }.min()
+
+        func finishCurrent(_ current: inout ParsedRule?, into rules: inout [IngressRule]) throws {
+            guard let value = current else { return }
+            guard let service = value.service, !service.isEmpty else {
+                throw ConfigParsingError.malformedIngress("每条规则都需要设置 service。")
+            }
+            var rule = IngressRule(
+                hostname: value.hostname?.isEmpty == false ? value.hostname : nil,
+                path: value.path?.isEmpty == false ? value.path : nil,
+                service: service,
+                preservedLines: value.preservedLines,
+                hostnameComment: value.hostnameComment,
+                pathComment: value.pathComment,
+                serviceComment: value.serviceComment
+            )
+            rule.fieldOffset = (value.fieldIndent ?? value.ruleIndent + 2) - value.ruleIndent
+            rules.append(rule)
+            current = nil
+        }
+
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            let indent = leadingWhitespaceCount(line)
+            let isRuleStart = indent == ruleIndent && (trimmed == "-" || trimmed.hasPrefix("- "))
+
+            if isRuleStart {
+                try finishCurrent(&current, into: &rules)
+                current = ParsedRule(ruleIndent: indent)
+                let afterDash = trimmed.dropFirst()
+                let remainder = String(afterDash).trimmingCharacters(in: .whitespaces)
+                if !remainder.isEmpty {
+                    let fieldIndent = indent + 1 + afterDash.prefix(while: { $0 == " " }).count
+                    if !remainder.hasPrefix("#") { current?.fieldIndent = fieldIndent }
+                    guard remainder.hasPrefix("#") || isPlainMappingField(remainder) else {
+                        throw ConfigParsingError.malformedIngress(
+                            "规则首行只支持普通 key: value；暂不支持 YAML 锚点、别名、标签或流式写法。"
+                        )
+                    }
+                    // A list item's first field shares the `-` line. Unknown fields must
+                    // be preserved as fields of this map, not as a second list item when
+                    // the rule is serialized after the editable fields.
+                    let preservedFieldLine = String(repeating: " ", count: fieldIndent) + remainder
+                    try applyKnownField(remainder, originalLine: preservedFieldLine, to: &current!)
+                }
+                continue
+            }
+
+            guard var value = current else {
+                leadingLines.append(line)
+                continue
+            }
+
+            if value.fieldIndent == nil, !trimmed.isEmpty, !trimmed.hasPrefix("#") {
+                guard indent > value.ruleIndent else { throw ConfigParsingError.malformedIngress("规则字段缩进无效。") }
+                value.fieldIndent = indent
+            }
+            if trimmed.isEmpty || trimmed.hasPrefix("#") {
+                value.preservedLines.append(line)
+            } else if indent == value.fieldIndent {
+                try applyKnownField(trimmed, originalLine: line, to: &value)
+            } else if value.previousFieldIsEditable {
+                throw ConfigParsingError.malformedIngress("hostname、path 和 service 需要使用单行值。请展开多行字段后再导入。")
+            } else {
+                value.preservedLines.append(line)
+            }
+            current = value
+        }
+        try finishCurrent(&current, into: &rules)
+        return (rules, leadingLines, ruleIndent ?? parentIndent + 2)
+    }
+
+    private func isPlainMappingField(_ field: String) -> Bool {
+        guard let colonIndex = field.firstIndex(of: ":") else { return false }
+        let key = YAMLScalar.decode(field[..<colonIndex].trimmingCharacters(in: .whitespaces))
+        guard !key.isEmpty,
+              key == "<<" || key.unicodeScalars.allSatisfy({ scalar in
+                  (48...57).contains(scalar.value)
+                      || (65...90).contains(scalar.value)
+                      || (97...122).contains(scalar.value)
+                      || scalar.value == 45
+                      || scalar.value == 95
+              }) else {
+            return false
+        }
+
+        let valueStart = field.index(after: colonIndex)
+        return valueStart == field.endIndex || field[valueStart].isWhitespace
+    }
+
+    private struct ParsedRule {
+        let ruleIndent: Int
+        var fieldIndent: Int?
+        var previousFieldIsEditable = false
+        var hostname: String?
+        var path: String?
+        var service: String?
+        var preservedLines: [String] = []
+        var hostnameComment: String?
+        var pathComment: String?
+        var serviceComment: String?
+    }
+
+    private func applyKnownField(
+        _ field: String,
+        originalLine: String,
+        to rule: inout ParsedRule
+    ) throws {
+        if YAMLTopLevelScalarLine.matches("<<", in: field) {
+            throw ConfigParsingError.malformedIngress("规则使用了 YAML 合并键。请先展开合并的字段后再导入。")
+        }
+        rule.previousFieldIsEditable = true
+        if let value = try parsedField("hostname", from: field) {
+            guard rule.hostname == nil else { throw ConfigParsingError.malformedIngress("同一条规则包含重复的 hostname。") }
+            rule.hostname = value.value
+            rule.hostnameComment = value.trailingComment
+        } else if let value = try parsedField("path", from: field) {
+            guard rule.path == nil else { throw ConfigParsingError.malformedIngress("同一条规则包含重复的 path。") }
+            rule.path = value.value
+            rule.pathComment = value.trailingComment
+        } else if let value = try parsedField("service", from: field) {
+            guard rule.service == nil else { throw ConfigParsingError.malformedIngress("同一条规则包含重复的 service。") }
+            rule.service = value.value
+            rule.serviceComment = value.trailingComment
+        } else {
+            rule.previousFieldIsEditable = false
+            rule.preservedLines.append(originalLine)
+        }
+    }
+
+    private func scalarValue(for key: String, in lines: [String]) throws -> String? {
+        var result: String?
+        for (index, line) in lines.enumerated() {
+            guard let value = try parsedField(key, from: line) else { continue }
+            let next = lines.dropFirst(index + 1).first {
+                let trimmed = $0.trimmingCharacters(in: .whitespaces)
+                return !trimmed.isEmpty && !trimmed.hasPrefix("#")
+            }
+            if let next, next.first?.isWhitespace == true {
+                throw ConfigParsingError.malformedIngress("\(key) 需要使用单行值。")
+            }
+            guard result == nil else { throw ConfigParsingError.malformedIngress("重复的顶层字段 \(key)。") }
+            result = value.value
+        }
+        return result?.isEmpty == false ? result : nil
+    }
+
+    private struct ParsedField {
+        let value: String
+        let trailingComment: String?
+    }
+
+    private func parsedField(_ key: String, from field: String) throws -> ParsedField? {
+        guard let raw = YAMLTopLevelScalarLine.rawValue(for: key, in: field) else { return nil }
+        let parts = splitTrailingComment(raw.trimmingCharacters(in: .whitespaces))
+        if let first = parts.value.first, "*&!>|[{".contains(first) {
+            throw ConfigParsingError.malformedIngress("\(key) 使用了别名、锚点或复杂 YAML 值。请在文本编辑器中修改这份配置，或将该字段改为单行字符串后再导入。")
+        }
+        let isNull = ["~", "null", "Null", "NULL"].contains(parts.value)
+        return ParsedField(value: isNull ? "" : YAMLScalar.decode(parts.value), trailingComment: parts.comment)
     }
 
     private func splitTrailingComment(_ raw: String) -> (value: String, comment: String?) {
@@ -569,9 +651,11 @@ struct CloudflaredConfigSerializer: Sendable {
         lines.append(document.ingressHeaderLine)
         lines.append(contentsOf: document.ingressLeadingLines)
         let ruleIndent = String(repeating: " ", count: document.ingressRuleIndent)
-        let fieldIndent = ruleIndent + "  "
-
         for rule in document.ingress {
+            let fieldIndent = ruleIndent + String(repeating: " ", count: rule.fieldOffset)
+            let firstFieldPrefix = rule.fieldOffset == 1
+                ? ruleIndent + "-\n" + fieldIndent
+                : ruleIndent + "-" + String(repeating: " ", count: rule.fieldOffset - 1)
             var fields: [(key: String, value: String, comment: String?)] = []
             if let hostname = normalized(rule.hostname) {
                 fields.append(("hostname", hostname, rule.hostnameComment))
@@ -586,7 +670,7 @@ struct CloudflaredConfigSerializer: Sendable {
             ))
 
             if let first = fields.first {
-                lines.append("\(ruleIndent)- \(first.key): \(quoted(first.value))\(formatted(first.comment))")
+                lines.append("\(firstFieldPrefix)\(first.key): \(quoted(first.value))\(formatted(first.comment))")
                 for field in fields.dropFirst() {
                     lines.append("\(fieldIndent)\(field.key): \(quoted(field.value))\(formatted(field.comment))")
                 }
@@ -739,7 +823,6 @@ enum ConfigurationActivationPlanner {
 
     private static func ingressRoutes(in document: CloudflaredConfigDocument) -> [IngressRouteSignature] {
         document.ingress
-            .filter { !$0.isCatchAll }
             .map { rule in
                 IngressRouteSignature(
                     hostname: rule.hostname?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "",
@@ -767,12 +850,16 @@ enum ConfigurationActivationPlanner {
         dnsHostnames: [String],
         tunnelName: String?,
         connectorIsActive: Bool,
-        canStartConnector: Bool
+        canStartConnector: Bool,
+        expectedTunnelID: UUID? = nil
     ) -> ConfigurationActivationPlan {
         let cleanTunnel = tunnelName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let usableTunnel = !cleanTunnel.isEmpty && !cleanTunnel.hasPrefix("-")
+        let revision = UUID()
         let dnsPlans = usableTunnel
-            ? uniqueHostnames(dnsHostnames).map { DNSRoutePlan(tunnelName: cleanTunnel, hostname: $0) }
+            ? uniqueHostnames(dnsHostnames).map {
+                DNSRoutePlan(tunnelName: cleanTunnel, hostname: $0, accountArguments: current.accountArguments, expectedTunnelID: expectedTunnelID, revision: revision)
+            }
             : []
         let routesChanged = previous.map { ingressRoutes(in: $0) } != ingressRoutes(in: current)
 
@@ -796,6 +883,6 @@ enum ConfigurationActivationPlanner {
         guard let value = value?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else {
             return nil
         }
-        return value
+        return value == "*" ? nil : value
     }
 }

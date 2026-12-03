@@ -106,7 +106,7 @@ private final class SparkleUpdaterDriver: AppUpdaterDriving {
             updaterDelegate: updateDelegate,
             userDriverDelegate: userDriverDelegate
         )
-        canCheckObservation = controller.updater.observe(\.canCheckForUpdates, options: [.new]) { _, _ in
+        canCheckObservation = controller.updater.observe(\.canCheckForUpdates, options: [.new]) { [weak self] _, _ in
             Task { @MainActor [weak self] in
                 self?.onCanCheckChange?()
             }

@@ -316,22 +316,21 @@ private struct ModelAlertPresenter: ViewModifier {
                         model.releaseActivationPresenter(presenterID)
                     }
                 ),
-                titleVisibility: .visible
-            ) {
-                if let prompt = model.activationPrompt {
-                    Button(prompt.confirmTitle) {
-                        ownsActivationPrompt = false
-                        model.releaseActivationPresenter(presenterID)
-                        model.confirmActivationPrompt()
-                    }
-                    Button(prompt.cancelTitle, role: .cancel) {
-                        ownsActivationPrompt = false
-                        model.releaseActivationPresenter(presenterID)
-                        model.dismissActivationPrompt()
-                    }
+                titleVisibility: .visible,
+                presenting: model.activationPrompt
+            ) { prompt in
+                Button(prompt.confirmTitle) {
+                    ownsActivationPrompt = false
+                    model.releaseActivationPresenter(presenterID)
+                    model.confirmActivationPrompt(prompt)
                 }
-            } message: {
-                Text(model.activationPrompt?.message ?? "")
+                Button(prompt.cancelTitle, role: .cancel) {
+                    ownsActivationPrompt = false
+                    model.releaseActivationPresenter(presenterID)
+                    model.dismissActivationPrompt(prompt)
+                }
+            } message: { prompt in
+                Text(prompt.message)
             }
     }
 

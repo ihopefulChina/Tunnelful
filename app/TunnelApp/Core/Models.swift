@@ -302,8 +302,8 @@ struct ConfigurationActivationPlan: Equatable, Sendable {
 
 enum ConfigurationActivationPrompt: Equatable, Sendable {
     case confirmDNS(DNSRoutePlan)
-    case confirmRestart(tunnelName: String)
-    case confirmStart(tunnelName: String)
+    case confirmRestart(tunnelName: String, revision: UUID)
+    case confirmStart(tunnelName: String, revision: UUID)
 
     var title: String {
         switch self {
@@ -342,11 +342,58 @@ enum ConfigurationActivationPrompt: Equatable, Sendable {
         switch self {
         case let .confirmDNS(plan):
             return "将执行 \(plan.displayCommand)。这会在你的 Cloudflare 账户中创建 DNS CNAME 记录，不会覆盖同名的已有记录。"
-        case let .confirmRestart(tunnelName):
-            return "本地 Ingress 已更新。重新启动 Tunnel “\(tunnelName)” 后，连接器才会使用新的 hostname。"
-        case let .confirmStart(tunnelName):
+        case let .confirmRestart(tunnelName, _):
+            return "本地 Ingress 已更新。重新启动 Tunnel “\(tunnelName)” 后，连接器才会使用保存后的路由规则。"
+        case let .confirmStart(tunnelName, _):
             return "本地配置已保存。启动 Tunnel “\(tunnelName)” 后，公网才会转发到源站。"
         }
+    }
+}
+
+/// Tracks configuration and credential selection without reading tunnel secrets.
+struct TunnelAccountContext: Equatable, Sendable {
+    private struct CredentialFile: Equatable, Sendable {
+        let url: URL
+        let device: UInt64?
+        let inode: UInt64?
+        let size: UInt64?
+        let modified: Date?
+
+        init(_ url: URL) {
+            self.url = url.resolvingSymlinksInPath()
+            let attributes = try? FileManager.default.attributesOfItem(atPath: self.url.path)
+            device = (attributes?[.systemNumber] as? NSNumber)?.uint64Value
+            inode = (attributes?[.systemFileNumber] as? NSNumber)?.uint64Value
+            size = (attributes?[.size] as? NSNumber)?.uint64Value
+            modified = attributes?[.modificationDate] as? Date
+        }
+    }
+
+    private let configurationURL: URL?
+    private let certificate: CredentialFile?
+    private let credentials: CredentialFile?
+
+    func usesSameTunnelCredentials(as other: Self) -> Bool {
+        credentials == other.credentials
+    }
+
+    var credentialFingerprint: String? {
+        guard let credentials, let inode = credentials.inode, let device = credentials.device,
+              let size = credentials.size, let modified = credentials.modified else { return nil }
+        return "\(credentials.url.path)\n\(device):\(inode):\(size):\(modified.timeIntervalSinceReferenceDate.bitPattern)"
+    }
+
+    init(arguments: [String]) {
+        func url(_ option: String) -> URL? {
+            guard let index = arguments.firstIndex(of: option), arguments.indices.contains(index + 1) else { return nil }
+            return URL(fileURLWithPath: arguments[index + 1])
+        }
+        configurationURL = url("--config")?.resolvingSymlinksInPath()
+        let certificateURL = url("--origincert") ?? EnvironmentInspector
+            .certificateCandidates(home: FileManager.default.homeDirectoryForCurrentUser)
+            .first { EnvironmentInspector.existingFile(at: $0) }
+        certificate = certificateURL.map(CredentialFile.init)
+        credentials = url("--credentials-file").map(CredentialFile.init)
     }
 }
 
@@ -354,8 +401,12 @@ struct DNSRoutePlan: Equatable, Sendable {
     let tunnelName: String
     let hostname: String
 
+    var accountArguments: [String] = []
+    var expectedTunnelID: UUID?
+    var revision: UUID?
+
     var arguments: [String] {
-        ["tunnel", "route", "dns", "--overwrite-dns=false", tunnelName, hostname]
+        ["tunnel"] + accountArguments + ["route", "dns", "--overwrite-dns=false", tunnelName, hostname]
     }
 
     var displayCommand: String {

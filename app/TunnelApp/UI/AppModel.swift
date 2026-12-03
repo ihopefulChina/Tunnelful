@@ -60,6 +60,7 @@ private struct EnvironmentReportSignature: Equatable {
     var installation: CloudflaredInstallation?
     var configDocument: CloudflaredConfigDocument?
     var tunnelState: TunnelDiscoveryState
+    var resolvedTunnelID: UUID?
     var launchAtLoginState: LaunchAtLoginState
     var startTunnelOnLaunch: Bool
     var loginState: CloudflaredLoginController.State
@@ -123,6 +124,12 @@ final class AppModel: ObservableObject {
     let processController: TunnelProcessController
     let loginController: CloudflaredLoginController
 
+    private static let namedCredentialKey = "selectedNamedTunnelCredential"
+    private static let selectedTunnelIDKey = "selectedConfigurationTunnelID"
+    private static let selectedPathKey = "selectedConfigurationPath"
+    private static let selectedIdentityKey = "selectedConfigurationIdentity"
+    private var selectedAccountContext: TunnelAccountContext?
+    private var synchronizedPublishDraft = PublishDraft()
     private static let appearanceKey = "appearance"
     private static let preferredExecutablePathKey = "preferredExecutablePath"
     private static let startTunnelOnLaunchKey = "startTunnelOnLaunch"
@@ -255,6 +262,30 @@ final class AppModel: ObservableObject {
         }
     }
 
+    private func tunnelReference(for selection: String) -> String {
+        // A UUID keeps DNS and run bound to the selected account entry even if an
+        // explicitly configured credentials file contains a different TunnelID.
+        availableTunnels.first(where: { $0.matchesSelection(selection) })?.id
+            ?? selection.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func selectedTunnelID(_ selection: String) -> UUID? {
+        if let match = availableTunnels.first(where: { $0.matchesSelection(selection) }) {
+            return UUID(uuidString: match.id)
+        }
+        return UUID(uuidString: selection) ?? Self.tunnelIDFromCredentialsFile(configDocument?.credentialsFile).flatMap(UUID.init(uuidString:))
+    }
+
+    func canRestartTunnel(named selection: String) -> Bool {
+        guard let running = processController.managedTunnelName,
+              processController.managedAccountContext == selectedAccountContext,
+              configurationSupportsTunnelSelection(selection) else { return false }
+        if let runningID = processController.managedTunnelID, let selectedID = selectedTunnelID(selection) {
+            return runningID == selectedID
+        }
+        return running.caseInsensitiveCompare(tunnelReference(for: selection)) == .orderedSame
+    }
+
     func configurationSupportsTunnelSelection(_ selection: String) -> Bool {
         guard let configDocument else { return false }
         let cleanSelection = selection.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -262,6 +293,14 @@ final class AppModel: ObservableObject {
 
         let selectedTunnel = tunnels.first {
             $0.isAvailable && $0.matchesSelection(cleanSelection)
+        }
+        if let credential = Self.tunnelIDFromCredentialsFile(configDocument.credentialsFile),
+           let credentialID = UUID(uuidString: credential) {
+            let selectedID = selectedTunnel.flatMap { UUID(uuidString: $0.id) }
+                ?? UUID(uuidString: cleanSelection)
+            let configuredID = configDocument.tunnel.flatMap(UUID.init(uuidString:))
+            if let selectedID, selectedID != credentialID { return false }
+            if let configuredID, configuredID != credentialID { return false }
         }
         if let configuredTunnel = configDocument.tunnel?
             .trimmingCharacters(in: .whitespacesAndNewlines),
@@ -271,7 +310,7 @@ final class AppModel: ObservableObject {
                 return true
             }
             if let selectedTunnel {
-                return configuredTunnel == selectedTunnel.id ||
+                return configuredTunnel.caseInsensitiveCompare(selectedTunnel.id) == .orderedSame ||
                     configuredTunnel.caseInsensitiveCompare(selectedTunnel.name) == .orderedSame
             }
             return false
@@ -300,9 +339,8 @@ final class AppModel: ObservableObject {
         let availableTunnels = tunnels.filter(\.isAvailable)
         if let configured = configuredTunnel?.trimmingCharacters(in: .whitespacesAndNewlines),
            !configured.isEmpty {
-            if let matchingTunnel = tunnels.first(where: { $0.matchesSelection(configured) }) {
-                return matchingTunnel.isAvailable ? matchingTunnel.name : nil
-            }
+            if let match = availableTunnels.first(where: { $0.matchesSelection(configured) }) { return match.name }
+            if tunnels.contains(where: { $0.matchesSelection(configured) }) { return nil }
             return configured
         }
         if let credentialTunnelID = tunnelIDFromCredentialsFile(credentialsFile) {
@@ -337,10 +375,12 @@ final class AppModel: ObservableObject {
     }
 
     var environmentReport: EnvironmentReport {
+        let resolvedID = preferredTunnelName.flatMap { configurationSupportsTunnelSelection($0) ? selectedTunnelID($0) : nil }
         let signature = EnvironmentReportSignature(
             installation: installation,
             configDocument: configDocument,
             tunnelState: tunnelDiscoveryState,
+            resolvedTunnelID: resolvedID,
             launchAtLoginState: launchAtLoginState,
             startTunnelOnLaunch: startTunnelOnLaunch,
             loginState: loginController.state
@@ -352,6 +392,7 @@ final class AppModel: ObservableObject {
             installation: installation,
             configDocument: configDocument,
             tunnelState: tunnelDiscoveryState,
+            resolvedTunnelID: resolvedID,
             launchAtLoginState: launchAtLoginState,
             startTunnelOnLaunch: startTunnelOnLaunch,
             processEnvironment: ProcessInfo.processInfo.environment
@@ -397,8 +438,14 @@ final class AppModel: ObservableObject {
         }
 
         discoveredConfigURLs = locator.discover()
-        if configDocument == nil, let first = discoveredConfigURLs.first {
-            importConfiguration(at: first)
+        cachedEnvironmentReport = nil
+        if configDocument == nil {
+            if let path = userDefaults.string(forKey: Self.selectedPathKey) {
+                importConfiguration(at: URL(fileURLWithPath: path),
+                                    expectedIdentity: userDefaults.string(forKey: Self.selectedIdentityKey))
+            } else if let first = discoveredConfigURLs.first {
+                importConfiguration(at: first)
+            }
         }
 
         if installation != nil {
@@ -429,9 +476,32 @@ final class AppModel: ObservableObject {
         }
         tunnelDiscoveryState = .loading
         do {
-            let refreshedTunnels = try await CloudflaredClient(installation: installation).listTunnels()
+            let document = configDocument
+            let account = document?.accountContext
+            if let document { try store.verifySourceUnchanged(for: document) }
+            let refreshedTunnels = try await CloudflaredClient(installation: installation).listTunnels(accountArguments: document?.accountArguments ?? [])
             guard generation == tunnelRefreshGeneration else { return }
+            if let document, let account {
+                try store.verifySourceUnchanged(for: document)
+                guard document.accountContext == account, selectedAccountContext?.usesSameTunnelCredentials(as: account) == true else {
+                    invalidatePendingDNSRoute()
+                    throw ConfigurationStoreError.tunnelSelectionChanged
+                }
+                if account != selectedAccountContext {
+                    invalidatePendingDNSRoute()
+                    selectedAccountContext = account
+                }
+            }
             tunnels = refreshedTunnels
+            if let plan = pendingDNSPlan, !dnsPlanMatchesCurrentTunnel(plan) {
+                invalidatePendingDNSRoute()
+                alertMessage = "账户中的 Tunnel 已变化，请确认选择后重新保存 DNS 计划。"
+            }
+            if userDefaults.string(forKey: Self.selectedTunnelIDKey) == nil,
+               let name = preferredTunnelName, configurationSupportsTunnelSelection(name),
+               let id = selectedTunnelID(name) {
+                userDefaults.set(id.uuidString, forKey: Self.selectedTunnelIDKey)
+            }
             tunnelDiscoveryState = .loaded(count: refreshedTunnels.count)
         } catch is CancellationError {
             if generation == tunnelRefreshGeneration {
@@ -454,7 +524,25 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func importConfiguration(at url: URL) {
+    private func configurationIdentity(_ document: CloudflaredConfigDocument) -> String {
+        [document.tunnel?.lowercased() ?? "",
+         document.resolvePath(document.credentialsFile)?.path ?? "",
+         document.resolvePath(document.originCertificate)?.path ?? ""].joined(separator: "\n")
+    }
+
+    private func rememberConfiguration(_ document: CloudflaredConfigDocument) {
+        selectedAccountContext = document.accountContext
+        // A named invocation can use the TunnelID inside an explicitly selected JSON file.
+        let usesNamedCredential = document.tunnel.flatMap(UUID.init(uuidString:)) == nil
+        userDefaults.set(usesNamedCredential ? selectedAccountContext?.credentialFingerprint : nil, forKey: Self.namedCredentialKey)
+        if let tunnel = document.tunnel, let id = UUID(uuidString: tunnel) {
+            userDefaults.set(id.uuidString, forKey: Self.selectedTunnelIDKey)
+        }
+        userDefaults.set(document.sourceURL?.path, forKey: Self.selectedPathKey)
+        userDefaults.set(configurationIdentity(document), forKey: Self.selectedIdentityKey)
+    }
+
+    func importConfiguration(at url: URL, expectedIdentity: String? = nil) {
         guard !isApplyingConfiguration else {
             alertMessage = "正在校验并保存配置，请完成后再更换配置文件。"
             return
@@ -468,7 +556,21 @@ final class AppModel: ObservableObject {
             return
         }
         do {
-            configDocument = try store.load(from: url)
+            let loaded = try store.load(from: url)
+            let previousCredential = userDefaults.string(forKey: Self.namedCredentialKey)
+            if let expectedIdentity, configurationIdentity(loaded) != expectedIdentity ||
+                (previousCredential != nil && loaded.accountContext.credentialFingerprint != previousCredential) {
+                alertMessage = "上次选中的配置已指向其他 Tunnel。请重新导入并确认后启动。"
+                return
+            }
+            tunnelRefreshGeneration &+= 1
+            isRefreshingTunnels = false
+            tunnelDiscoveryState = .notChecked
+            tunnels = []
+            configDocument = loaded
+            if expectedIdentity == nil { userDefaults.removeObject(forKey: Self.selectedTunnelIDKey) }
+            rememberConfiguration(loaded)
+            lastBackupURL = nil
             configurationDraft = configDocument
             if !discoveredConfigURLs.contains(url) {
                 discoveredConfigURLs.append(url)
@@ -505,6 +607,9 @@ final class AppModel: ObservableObject {
         panel.canChooseDirectories = false
         guard panel.runModal() == .OK, let url = panel.url else { return }
         importConfiguration(at: url)
+        if selectedConfigURL == url.standardizedFileURL, installation != nil {
+            Task { await refreshTunnels(reportErrors: false) }
+        }
     }
 
     func chooseCloudflaredExecutable() {
@@ -534,8 +639,10 @@ final class AppModel: ObservableObject {
             alertMessage = CloudflaredError.executableNotFound.localizedDescription
             return
         }
-        Task { @MainActor in
-            await loginController.start(executableURL: installation.executableURL) { [weak self] in
+        let controller = loginController
+        Task { @MainActor [weak self] in
+            guard self?.isTerminating == false else { return }
+            await controller.start(executableURL: installation.executableURL) { [weak self] in
                 guard let self else { return }
                 Task { await self.bootstrap(reportErrors: true) }
             }
@@ -648,7 +755,7 @@ final class AppModel: ObservableObject {
         service: String,
         path: String?
     ) -> Bool {
-        guard let pendingDNSPlan, let configDocument else { return false }
+        guard let pendingDNSPlan, let configDocument, configurationSupportsTunnelSelection(tunnelName) else { return false }
         let cleanTunnel = tunnelName.trimmingCharacters(in: .whitespacesAndNewlines)
         let savedTunnel = preferredTunnelName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let cleanHostname = hostname.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -656,10 +763,10 @@ final class AppModel: ObservableObject {
         let cleanPath = path?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 
         let planMatchesDraft =
-            pendingDNSPlan.tunnelName.caseInsensitiveCompare(cleanTunnel) == .orderedSame &&
+            pendingDNSPlan.tunnelName.caseInsensitiveCompare(tunnelReference(for: cleanTunnel)) == .orderedSame &&
             pendingDNSPlan.hostname.caseInsensitiveCompare(cleanHostname) == .orderedSame
         let tunnelMatchesSavedConfiguration =
-            cleanTunnel.caseInsensitiveCompare(savedTunnel) == .orderedSame
+            tunnelReference(for: cleanTunnel).caseInsensitiveCompare(tunnelReference(for: savedTunnel)) == .orderedSame
         let routeMatchesSavedConfiguration = configDocument.ingress.contains { rule in
             guard !rule.isCatchAll else { return false }
             let savedHostname = rule.hostname?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -713,12 +820,13 @@ final class AppModel: ObservableObject {
 
     func resetPublishDraftFromConfiguration() {
         let rule = configDocument?.primaryIngressRule
-        publishDraft = PublishDraft(
+        synchronizedPublishDraft = PublishDraft(
             tunnelName: preferredTunnelName ?? "",
             hostname: rule?.hostname?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
             service: rule?.service.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
             path: rule?.path?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         )
+        publishDraft = synchronizedPublishDraft
     }
 
     private func clearActivationFollowUp() {
@@ -743,9 +851,9 @@ final class AppModel: ObservableObject {
         } else if let action = pendingConnectorFollowUp {
             switch action {
             case let .restart(name):
-                next = .confirmRestart(tunnelName: name)
+                next = .confirmRestart(tunnelName: name, revision: UUID())
             case let .start(name):
-                next = .confirmStart(tunnelName: name)
+                next = .confirmStart(tunnelName: name, revision: UUID())
             }
         } else {
             pendingDNSPlan = nil
@@ -765,7 +873,12 @@ final class AppModel: ObservableObject {
         activationPrompt = next
     }
 
+    func publishDNSPreview(tunnelName: String, hostname: String) -> DNSRoutePlan {
+        DNSRoutePlan(tunnelName: tunnelReference(for: tunnelName), hostname: hostname, accountArguments: configDocument?.accountArguments ?? [])
+    }
+
     func presentPendingDNSConfirmation() {
+        guard !isRoutingDNS, !isApplyingConfiguration else { return }
         guard let plan = pendingDNSPlan ?? queuedDNSPlans.first else { return }
         if queuedDNSPlans.isEmpty {
             queuedDNSPlans = [plan]
@@ -775,25 +888,23 @@ final class AppModel: ObservableObject {
         activationPrompt = .confirmDNS(plan)
     }
 
-    func confirmActivationPrompt() {
-        let prompt = activationPrompt
+    func confirmActivationPrompt(_ prompt: ConfigurationActivationPrompt) {
+        guard prompt == activationPrompt, !isApplyingConfiguration, !isRoutingDNS else { return }
         activationPrompt = nil
         switch prompt {
         case let .confirmDNS(plan):
             Task { await routeDNS(plan) }
-        case let .confirmRestart(name):
+        case let .confirmRestart(name, _):
             pendingConnectorFollowUp = nil
-            restartTunnel(named: name)
-        case let .confirmStart(name):
+            if canRestartTunnel(named: name) { restartTunnel(named: name) }
+        case let .confirmStart(name, _):
             pendingConnectorFollowUp = nil
             startTunnel(named: name)
-        case nil:
-            break
         }
     }
 
-    func dismissActivationPrompt() {
-        guard let prompt = activationPrompt else { return }
+    func dismissActivationPrompt(_ prompt: ConfigurationActivationPrompt) {
+        guard prompt == activationPrompt else { return }
         activationPrompt = nil
         switch prompt {
         case .confirmDNS:
@@ -808,9 +919,9 @@ final class AppModel: ObservableObject {
         let next: ConfigurationActivationPrompt
         switch action {
         case let .restart(name):
-            next = .confirmRestart(tunnelName: name)
+            next = .confirmRestart(tunnelName: name, revision: UUID())
         case let .start(name):
-            next = .confirmStart(tunnelName: name)
+            next = .confirmStart(tunnelName: name, revision: UUID())
         }
         activationPromptGeneration &+= 1
         let generation = activationPromptGeneration
@@ -905,8 +1016,7 @@ final class AppModel: ObservableObject {
             alertMessage = "请输入 HTTP/HTTPS URL、unix: 路径或 http_status 源站。"
             return
         }
-        if let knownTunnel = tunnels.first(where: { $0.matchesSelection(cleanTunnelName) }),
-           !knownTunnel.isAvailable {
+        if isKnownDeletedTunnel(cleanTunnelName) {
             alertMessage = "所选 Tunnel 已删除，无法发布或启动。请改选一个可用 Tunnel。"
             return
         }
@@ -918,9 +1028,13 @@ final class AppModel: ObservableObject {
         isApplyingConfiguration = true
         defer { isApplyingConfiguration = false }
 
-        document.tunnel = tunnels.first(where: {
-            $0.isAvailable && $0.matchesSelection(cleanTunnelName)
-        })?.id ?? cleanTunnelName
+        let accountContext = document.accountContext
+        guard accountContext == selectedAccountContext else {
+            alertMessage = ConfigurationStoreError.tunnelSelectionChanged.localizedDescription
+            return
+        }
+        let expectedID = selectedTunnelID(cleanTunnelName)
+        document.tunnel = tunnelReference(for: cleanTunnelName)
         document.upsert(hostname: cleanHostname, path: cleanPath, service: cleanService)
         let localErrors = document.validationIssues().filter { $0.severity == .error }
         guard localErrors.isEmpty else {
@@ -940,10 +1054,19 @@ final class AppModel: ObservableObject {
                 previewURL: previewURL
             )
             guard canContinueConfigurationOperation(for: previewURL) else { return }
+            guard configurationSupportsTunnelSelection(cleanTunnelName), !isKnownDeletedTunnel(cleanTunnelName),
+                  document.tunnel == tunnelReference(for: cleanTunnelName),
+                  expectedID == selectedTunnelID(cleanTunnelName), accountContext == document.accountContext else {
+                alertMessage = "校验期间 Tunnel 或账户凭据发生变化，请确认选择后重新保存。"
+                return
+            }
             let saveResult = try store.save(document, to: destinationURL)
             document.sourceURL = destinationURL
             document.markPersistedOnDisk()
             configDocument = document
+            rememberConfiguration(document)
+            synchronizedPublishDraft = PublishDraft(tunnelName: cleanTunnelName, hostname: cleanHostname, service: cleanService, path: cleanPath ?? "")
+            publishDraft = synchronizedPublishDraft
             configurationDraft = document
             lastBackupURL = saveResult.backupURL
             lastValidationMessage = validation.isEmpty ? "官方校验通过。" : validation
@@ -953,9 +1076,10 @@ final class AppModel: ObservableObject {
                     previous: previousDocument,
                     current: document,
                     dnsHostnames: [cleanHostname],
-                    tunnelName: cleanTunnelName,
-                    connectorIsActive: isManagedConnectorActive,
-                    canStartConnector: tunnelIsEligibleToStart(named: cleanTunnelName)
+                    tunnelName: document.tunnel,
+                    connectorIsActive: canRestartTunnel(named: cleanTunnelName),
+                    canStartConnector: tunnelIsEligibleToStart(named: cleanTunnelName),
+                    expectedTunnelID: expectedID
                 )
             )
         } catch is CancellationError {
@@ -968,9 +1092,14 @@ final class AppModel: ObservableObject {
         }
     }
 
+    private func dnsPlanMatchesCurrentTunnel(_ plan: DNSRoutePlan) -> Bool {
+        configurationSupportsTunnelSelection(plan.tunnelName) && !isKnownDeletedTunnel(plan.tunnelName)
+            && plan.expectedTunnelID == selectedTunnelID(plan.tunnelName)
+    }
+
     func routeDNS(_ plan: DNSRoutePlan) async {
         guard !isTerminating else { return }
-        guard !isRoutingDNS else { return }
+        guard !isRoutingDNS, !isApplyingConfiguration else { return }
         let tunnelName = plan.tunnelName.trimmingCharacters(in: .whitespacesAndNewlines)
         let hostname = plan.hostname.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !tunnelName.isEmpty, !hostname.isEmpty,
@@ -994,6 +1123,11 @@ final class AppModel: ObservableObject {
         }
         do {
             try store.verifySourceUnchanged(for: document)
+            guard selectedAccountContext == document.accountContext, dnsPlanMatchesCurrentTunnel(plan) else {
+                invalidatePendingDNSRoute()
+                alertMessage = "账户凭据或 Tunnel 已变化，请确认后重新保存并生成 DNS 计划。"
+                return
+            }
         } catch ConfigurationStoreError.fileChangedSinceLoad {
             pendingDNSPlan = nil
             lastDNSRouteMessage = nil
@@ -1046,7 +1180,7 @@ final class AppModel: ObservableObject {
             alertMessage = "正在配置 DNS 路由，请完成后再保存配置。"
             return
         }
-        guard let installation, let destinationURL = document.sourceURL else {
+        guard let installation, let destinationURL = document.sourceURL, destinationURL == selectedConfigURL else {
             alertMessage = "请先导入配置并检测 cloudflared，再保存。"
             return
         }
@@ -1075,11 +1209,19 @@ final class AppModel: ObservableObject {
             let result = try store.save(document, to: destinationURL)
             var persisted = document
             persisted.markPersistedOnDisk()
+            let refreshPublishDraft = publishDraft == synchronizedPublishDraft
             configDocument = persisted
+            if refreshPublishDraft { resetPublishDraftFromConfiguration() }
             configurationDraft = persisted
             lastBackupURL = result.backupURL
             lastValidationMessage = output.isEmpty ? "官方校验通过。" : output
             lastValidationSucceeded = true
+            guard persisted.accountContext == selectedAccountContext else {
+                invalidatePendingDNSRoute()
+                alertMessage = "本地配置已保存。账户凭据已变化，请重新导入配置后再发布或启动。"
+                return
+            }
+            rememberConfiguration(persisted)
             let addedHostnames = ConfigurationActivationPlanner.addedHostnames(
                 from: previousDocument,
                 to: document
@@ -1089,8 +1231,8 @@ final class AppModel: ObservableObject {
                 credentialsFile: document.credentialsFile,
                 tunnels: tunnels
             )
-            if !addedHostnames.isEmpty,
-               tunnelName == nil || tunnelName?.hasPrefix("-") == true {
+            let reference = tunnelName.flatMap { configurationSupportsTunnelSelection($0) ? tunnelReference(for: $0) : nil }
+            if !addedHostnames.isEmpty, reference == nil || reference?.hasPrefix("-") == true {
                 alertMessage = "本地配置已保存。请到“发布服务”选择 Tunnel，再确认 DNS 路由。"
             }
             beginActivationFollowUp(
@@ -1098,9 +1240,10 @@ final class AppModel: ObservableObject {
                     previous: previousDocument,
                     current: document,
                     dnsHostnames: addedHostnames,
-                    tunnelName: tunnelName,
-                    connectorIsActive: isManagedConnectorActive,
-                    canStartConnector: tunnelName.map { tunnelIsEligibleToStart(named: $0) } ?? false
+                    tunnelName: reference,
+                    connectorIsActive: tunnelName.map(canRestartTunnel(named:)) ?? false,
+                    canStartConnector: tunnelName.map { tunnelIsEligibleToStart(named: $0) } ?? false,
+                    expectedTunnelID: reference.flatMap(selectedTunnelID)
                 )
             )
         } catch is CancellationError {
@@ -1199,7 +1342,7 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func startTunnel(named tunnelName: String) {
+    func startTunnel(named tunnelName: String, automatic: Bool = false) {
         guard !isTerminating else { return }
         guard !isRoutingDNS else {
             alertMessage = "正在配置 DNS 路由，请完成后再启动 Tunnel。"
@@ -1240,21 +1383,39 @@ final class AppModel: ObservableObject {
         }
         let client = CloudflaredClient(installation: installation)
         let arguments = client.runArguments(
-            tunnel: name,
+            tunnel: tunnelReference(for: name),
             configURL: selectedConfigURL,
+            credentialsURL: configDocument?.resolvePath(configDocument?.credentialsFile),
+            originCertificateURL: configDocument?.resolvePath(configDocument?.originCertificate),
             transportProtocol: transportProtocol
         )
         let executableURL = installation.executableURL
+        let reference = tunnelReference(for: name)
+        let targetID = selectedTunnelID(name)
+        let configuration = configDocument
         Task { @MainActor in
+            guard !isTerminating, let configuration else { return }
+            guard configuration == configDocument else {
+                if automatic { startupAutomationMessage = "配置已切换，已取消本次自动启动。" }
+                return
+            }
             do {
+                try store.verifySourceUnchanged(for: configuration)
+                guard configuration.accountContext == selectedAccountContext, configurationSupportsTunnelSelection(name),
+                      !isKnownDeletedTunnel(name), targetID == selectedTunnelID(name) else {
+                    throw ConfigurationStoreError.tunnelSelectionChanged
+                }
                 try await processController.start(
                     executableURL: executableURL,
                     arguments: arguments,
-                    tunnelName: name
+                    tunnelName: reference,
+                    tunnelID: targetID,
+                    registrationLogsVisible: configuration.registrationLogsVisible
                 )
-                startupAutomationMessage = nil
+                startupAutomationMessage = automatic ? "已按设置启动当前 Tunnel。" : nil
             } catch {
                 guard !isTerminating else { return }
+                if automatic { startupAutomationMessage = "自动启动 Tunnel 失败：\(error.localizedDescription)" }
                 alertMessage = error.localizedDescription
             }
         }
@@ -1296,6 +1457,10 @@ final class AppModel: ObservableObject {
             alertMessage = "所选 Tunnel 已删除，无法重新启动。请改选一个可用 Tunnel。"
             return
         }
+        if isManagedConnectorActive, !canRestartTunnel(named: name) {
+            alertMessage = "当前运行的是其他 Tunnel 或配置。如需切换，请先停止正在运行的连接器。"
+            return
+        }
         guard selectedConfigURL != nil else {
             alertMessage = "请先导入与该 Tunnel 对应的本地配置，再重新启动。"
             return
@@ -1306,18 +1471,38 @@ final class AppModel: ObservableObject {
         }
         let client = CloudflaredClient(installation: installation)
         let arguments = client.runArguments(
-            tunnel: name,
+            tunnel: tunnelReference(for: name),
             configURL: selectedConfigURL,
+            credentialsURL: configDocument?.resolvePath(configDocument?.credentialsFile),
+            originCertificateURL: configDocument?.resolvePath(configDocument?.originCertificate),
             transportProtocol: transportProtocol
         )
         let executableURL = installation.executableURL
+        let reference = tunnelReference(for: name)
+        let targetID = selectedTunnelID(name)
+        let configuration = configDocument
         Task { @MainActor in
+            guard !isTerminating, let configuration, configuration == configDocument else { return }
             do {
+                let expected = configuration.sourceSnapshot?.currentState()
+                let account = configuration.accountContext
+                if isManagedConnectorActive, account != processController.managedAccountContext || !canRestartTunnel(named: name) {
+                    throw ConfigurationStoreError.tunnelSelectionChanged
+                }
                 try await processController.restart(
                     executableURL: executableURL,
                     arguments: arguments,
-                    tunnelName: name
-                )
+                    tunnelName: reference,
+                    tunnelID: targetID,
+                    registrationLogsVisible: configuration.registrationLogsVisible
+                ) { [weak model = self] in
+                    guard let model, !model.isTerminating else { throw CloudflaredError.commandCancelled }
+                    guard model.configDocument == configuration, configuration.sourceSnapshot?.currentState() == expected,
+                          model.selectedAccountContext == account, account == configuration.accountContext,
+                          model.configurationSupportsTunnelSelection(name), !model.isKnownDeletedTunnel(name),
+                          model.selectedTunnelID(name) == targetID else { throw ConfigurationStoreError.tunnelSelectionChanged }
+                    try model.store.verifySourceUnchanged(for: configuration)
+                }
                 startupAutomationMessage = nil
             } catch {
                 guard !isTerminating else { return }
@@ -1346,8 +1531,8 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func isKnownDeletedTunnel(_ name: String) -> Bool {
-        tunnels.contains { !$0.isAvailable && $0.matchesSelection(name) }
+    func isKnownDeletedTunnel(_ name: String) -> Bool {
+        !availableTunnels.contains { $0.matchesSelection(name) } && tunnels.contains { $0.matchesSelection(name) }
     }
 
     func openMainWindow(section: AppSection? = nil, openWindow: OpenWindowAction) {
@@ -1381,15 +1566,14 @@ final class AppModel: ObservableObject {
             startupAutomationMessage = "已启用自动启动 Tunnel，但当前配置与可运行 Tunnel 不匹配。"
             return
         }
+        if let savedID = userDefaults.string(forKey: Self.selectedTunnelIDKey),
+           selectedTunnelID(tunnelName) != UUID(uuidString: savedID) {
+            startupAutomationMessage = "无法核实当前 Tunnel 与上次选择的 UUID 一致。请检查账户或重新导入配置。"
+            return
+        }
         guard processController.processState == .stopped else { return }
         startupAutomationMessage = "正在按设置启动当前 Tunnel。"
-        startTunnel(named: tunnelName)
-        switch processController.processState {
-        case .running, .starting:
-            startupAutomationMessage = "已按设置启动当前 Tunnel。"
-        case .failed, .stopped:
-            startupAutomationMessage = "自动启动 Tunnel 未完成；请查看错误提示后重试。"
-        }
+        startTunnel(named: tunnelName, automatic: true)
     }
 
     private func applyAppearance() {

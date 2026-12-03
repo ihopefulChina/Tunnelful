@@ -75,6 +75,109 @@ final class ConfigurationTests: XCTestCase {
         XCTAssertTrue(serialized.contains("tunnel: 'selected-tunnel'"))
     }
 
+    func testSpecificPublishPrecedesBroadRuleForSameHost() throws {
+        var document = try CloudflaredConfigParser().parse(contents: sample)
+        document.upsert(hostname: "dev.example.com", path: "^/api/", service: "http_status:201")
+        XCTAssertEqual(document.ingress.first?.path, "^/api/")
+        XCTAssertEqual(document.ingress[1].service, "http://127.0.0.1:3000")
+    }
+
+    func testIndentlessIngressRoundTrip() throws {
+        let parser = CloudflaredConfigParser()
+        let source = "ingress:\n- hostname: dev.example.com\n  service: http_status:200\n- service: http_status:404\nprotocol: auto\n"
+        let doc = try parser.parse(contents: source)
+        XCTAssertEqual(doc.ingress.count, 2)
+        XCTAssertEqual(try parser.parse(contents: CloudflaredConfigSerializer().serialize(doc)).ingress.first?.hostname, "dev.example.com")
+    }
+
+    func testUnsupportedEditableYAMLScalarsFailAtImport() {
+        for field in ["hostname: *host", "path: >-\n      ^/api/", "hostname: &alias dev.example.com",
+                      "path: ^/api/\n      continued", "hostname: 'multi\n      line'", "<<: *route"] {
+            let source = "ingress:\n  - \(field)\n    service: http_status:200\n  - service: http_status:404"
+            XCTAssertThrowsError(try CloudflaredConfigParser().parse(contents: source), field)
+        }
+    }
+
+    func testWildcardFallbackAndSharedPathKeepFirstMatchOrder() throws {
+        let source = """
+        ingress:
+        - hostname: '*.example.com'
+          path: ^/api/
+          service: http_status:202
+        - hostname: '*'
+          path: ^/admin/
+          service: http_status:203
+        - hostname: '*'
+          service: http_status:410
+        """
+        var doc = try CloudflaredConfigParser().parse(contents: source)
+        XCTAssertTrue(doc.validationIssues().isEmpty)
+        doc.upsert(hostname: "dev.example.com", path: "^/api/", service: "http_status:201")
+        XCTAssertEqual(doc.ingress.first?.service, "http_status:201")
+        XCTAssertEqual(doc.ingress.count, 4)
+        XCTAssertEqual(doc.ingress.last?.service, "http_status:410")
+        XCTAssertFalse(ConfigurationActivationPlanner.routableHostnames(in: doc).contains("*"))
+    }
+
+    func testFlexibleYAMLIndentationAndNullFieldsSurviveRoundTrip() throws {
+        let parser = CloudflaredConfigParser()
+        let source = """
+        "ingress" :    # keep
+          -   hostname: dev.example.com
+              path: null
+              service: http_status:201
+              originRequest:
+                connectTimeout: 3s
+          -
+                hostname: ~
+                service: http_status:404
+        """
+        let doc = try parser.parse(contents: source)
+        XCTAssertNil(doc.ingress[0].path)
+        XCTAssertTrue(doc.ingress[1].isCatchAll)
+        let saved = CloudflaredConfigSerializer().serialize(doc)
+        let restored = try parser.parse(contents: saved)
+        XCTAssertEqual(restored.ingress.map(\.service), ["http_status:201", "http_status:404"])
+        XCTAssertTrue(restored.validationIssues().isEmpty)
+        XCTAssertTrue(saved.contains("connectTimeout: 3s"))
+    }
+
+    func testEscapedYAMLKeysRetainAccountAndRoutingOnSave() throws {
+        let source = #"""
+        "originc\u0065rt": old.pem
+        ingress:
+        - service: http_status:200
+          "ho\x73tname": dev.example.com
+        - service: http_status:404
+        """#
+        var document = try CloudflaredConfigParser().parse(contents: source)
+        XCTAssertEqual(document.originCertificate, "old.pem")
+        XCTAssertEqual(document.ingress.first?.hostname, "dev.example.com")
+        document.ingress[0].hostname = "new.example.com"
+        let saved = CloudflaredConfigSerializer().serialize(document)
+        XCTAssertFalse(saved.contains(#"ho\x73tname"#))
+        XCTAssertEqual(try CloudflaredConfigParser().parse(contents: saved).ingress.first?.hostname, "new.example.com")
+    }
+
+    func testAmbiguousYAMLIsRejectedBeforeEditing() {
+        for source in [
+            "tunnel: one\ntunnel: two\ningress:\n- service: http_status:404",
+            "defaults: &common {tunnel: alternate}\n<<: *common\ningress:\n- service: http_status:404",
+            "ingress:\n- service: http_status:201\n  service: http_status:404",
+            "tunnel: one\n---\ntunnel: two\ningress:\n- service: http_status:404"
+        ] {
+            XCTAssertThrowsError(try CloudflaredConfigParser().parse(contents: source), source)
+        }
+    }
+
+    func testFallbackOnlyEditRequestsRestart() throws {
+        let before = try CloudflaredConfigParser().parse(contents: sample)
+        var after = before
+        after.ingress[1].service = "http_status:503"
+        let plan = ConfigurationActivationPlanner.plan(previous: before, current: after, dnsHostnames: [], tunnelName: "demo", connectorIsActive: true, canStartConnector: false)
+        XCTAssertEqual(plan.connectorAction, .restart(tunnelName: "demo"))
+    }
+
     func testUpsertInsertsBeforeCatchAll() throws {
         var document = try CloudflaredConfigParser().parse(contents: sample)
         document.upsert(hostname: "admin.example.com", service: "http://127.0.0.1:4000")
@@ -979,11 +1082,12 @@ final class ConfigurationTests: XCTestCase {
             service: "http://127.0.0.1:3000"
         )
         let plan = try XCTUnwrap(model.pendingDNSPlan)
-        model.dismissActivationPrompt()
+        model.dismissActivationPrompt(try XCTUnwrap(model.activationPrompt))
 
         XCTAssertEqual(model.pendingDNSPlan, plan)
         try await Task.sleep(for: .milliseconds(50))
-        XCTAssertEqual(model.activationPrompt, .confirmStart(tunnelName: "sample-tunnel-id"))
+        guard case let .confirmStart(name, _) = model.activationPrompt else { return XCTFail("缺少启动确认") }
+        XCTAssertEqual(name, "sample-tunnel-id")
     }
 
     @MainActor
@@ -1431,12 +1535,463 @@ final class ConfigurationTests: XCTestCase {
         XCTAssertFalse(model.terminationRisks.isApplyingConfiguration)
     }
 
+    @MainActor
+    func testAccountScopedDiscoveryPublishAndDNSRevision() async throws {
+        let fixture = try ConfigurationFixture()
+        let id = UUID().uuidString.lowercased()
+        let otherID = UUID().uuidString.lowercased()
+        let url = try fixture.configuration("imported.yml", contents: """
+        tunnel: shared
+        origincert: account.pem
+        credentials-file: \(id).json
+        ingress:
+        - service: http_status:404
+        """)
+        let cert = fixture.root.appendingPathComponent("account.pem")
+        let marker = fixture.root.appendingPathComponent("dns")
+        let executable = try fixture.executable("""
+        case " $* " in
+          *" list "*)
+            id='\(otherID)'
+            if [ "$2" = --config ] && [ "$3" = "\(url.path)" ] && [ "$4" = --origincert ] && [ "$5" = "\(cert.path)" ]; then id='\(id)'; fi
+            printf '[{"name":"shared","id":"%s"}]' "$id" ;;
+          *" route dns "*)
+            printf '%s\\n' "$@" > "\(marker.path)" ;;
+        esac
+        """)
+        let model = fixture.model(executable: executable)
+        model.importConfiguration(at: url)
+        await model.refreshTunnels()
+        XCTAssertEqual(model.availableTunnels.map(\.id), [id])
+        await model.applyLocalPublish(tunnelName: "shared", hostname: "dev.example.com", service: "http_status:200")
+        let first = try XCTUnwrap(model.pendingDNSPlan)
+        XCTAssertEqual(model.configDocument?.tunnel, id)
+        XCTAssertFalse(model.publishDraftMatchesPendingPlanAndSavedConfiguration(
+            tunnelName: "unrelated", hostname: first.hostname, service: "http_status:200", path: nil))
+        await model.applyLocalPublish(tunnelName: "shared", hostname: first.hostname, service: "http_status:201")
+        let next = try XCTUnwrap(model.pendingDNSPlan)
+        XCTAssertNotEqual(first, next)
+        model.confirmActivationPrompt(.confirmDNS(first))
+        model.dismissActivationPrompt(.confirmDNS(first))
+        XCTAssertEqual(model.activationPrompt, .confirmDNS(next))
+        await model.routeDNS(first)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path))
+        await model.routeDNS(next)
+        let arguments = try String(contentsOf: marker, encoding: .utf8).split(separator: "\n").map(String.init)
+        XCTAssertEqual(arguments, ["tunnel", "--config", url.path, "--origincert", cert.path,
+                                   "--credentials-file", fixture.root.appendingPathComponent(id + ".json").path,
+                                   "route", "dns", "--overwrite-dns=false", id, first.hostname])
+
+        let conflict = try fixture.configuration("conflict.yml", contents: """
+        tunnel: shared
+        credentials-file: \(id).json
+        ingress:
+        - service: http_status:404
+        """)
+        model.importConfiguration(at: conflict)
+        XCTAssertNil(model.lastBackupURL)
+        XCTAssertTrue(model.configurationSupportsTunnelSelection("shared"))
+        XCTAssertEqual(model.publishDNSPreview(tunnelName: "shared", hostname: first.hostname).tunnelName, "shared")
+        await model.refreshTunnels()
+        XCTAssertEqual(model.availableTunnels.first?.id, otherID)
+        XCTAssertFalse(model.configurationSupportsTunnelSelection("shared"))
+        let original = try Data(contentsOf: conflict)
+        await model.applyLocalPublish(tunnelName: "shared", hostname: first.hostname, service: "http_status:200")
+        XCTAssertEqual(try Data(contentsOf: conflict), original)
+        XCTAssertNil(model.pendingDNSPlan)
+
+        let renamed = try fixture.configuration("renamed.yml", contents: """
+        tunnel: shared
+        credentials-file: custom.json
+        ingress:
+        - service: http_status:404
+        """)
+        model.importConfiguration(at: renamed)
+        await model.refreshTunnels()
+        await model.applyLocalPublish(tunnelName: "shared", hostname: first.hostname, service: "http_status:200")
+        XCTAssertEqual(model.configDocument?.tunnel, otherID)
+        let renamedPlan = try XCTUnwrap(model.pendingDNSPlan)
+        XCTAssertEqual(renamedPlan.tunnelName, otherID)
+        XCTAssertEqual(renamedPlan.expectedTunnelID, UUID(uuidString: otherID))
+        XCTAssertTrue(renamedPlan.arguments.contains(fixture.root.appendingPathComponent("custom.json").path))
+    }
+
+    @MainActor
+    func testAccountRefreshInvalidatesConflictingDNSAndInFlightSave() async throws {
+        let fixture = try ConfigurationFixture()
+        let localID = UUID().uuidString
+        let otherID = UUID().uuidString
+        let url = try fixture.configuration("manual.yml", contents: """
+        tunnel: shared
+        credentials-file: \(localID).json
+        ingress:
+        - service: http_status:404
+        """)
+        let original = try Data(contentsOf: url)
+        let marker = fixture.root.appendingPathComponent("dns")
+        let executable = try fixture.executable("""
+        case " $* " in
+          *" list "*) echo '[{"name":"shared","id":"\(otherID)"}]' ;;
+          *" route dns "*) touch '\(marker.path)' ;;
+        esac
+        """)
+        let gate = ControlledConfigurationValidator {}
+        let editing = fixture.model(executable: executable, validator: gate)
+        editing.importConfiguration(at: url)
+        let save = Task {
+            await editing.applyLocalPublish(tunnelName: "shared", hostname: "api.example.com", service: "http_status:201")
+        }
+        for _ in 0..<100 where gate.previewURL == nil { try await Task.sleep(nanoseconds: 5_000_000) }
+        await editing.refreshTunnels()
+        gate.complete(with: .success(""))
+        await save.value
+        XCTAssertEqual(try Data(contentsOf: url), original)
+        XCTAssertNil(editing.pendingDNSPlan)
+
+        let model = fixture.model(executable: executable)
+        model.importConfiguration(at: url)
+        await model.applyLocalPublish(tunnelName: "shared", hostname: "dev.example.com", service: "http_status:200")
+        let pending = try XCTUnwrap(model.pendingDNSPlan)
+        await model.refreshTunnels()
+        await model.routeDNS(pending)
+        XCTAssertNil(model.pendingDNSPlan)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path))
+    }
+
+    @MainActor
+    func testSameConfigurationPathAndNameWithChangedCredentialsCannotRestartOldProcess() async throws {
+        let fixture = try ConfigurationFixture()
+        let body = "tunnel: shared\ncredentials-file: first.json\ningress:\n- service: http_status:404"
+        let url = try fixture.configuration("manual.yml", contents: body)
+        let executable = try fixture.executable("exec /bin/sleep 15")
+        let model = fixture.model(executable: executable)
+        model.importConfiguration(at: url)
+        model.startTunnel(named: "shared")
+        for _ in 0..<100 where model.processController.managedTunnelName == nil { try await Task.sleep(nanoseconds: 5_000_000) }
+        XCTAssertTrue(model.canRestartTunnel(named: "shared"))
+        _ = try fixture.configuration("manual.yml", contents: body.replacingOccurrences(of: "first.json", with: "second.json"))
+        model.importConfiguration(at: url)
+        XCTAssertFalse(model.canRestartTunnel(named: "shared"))
+        await withCheckedContinuation { continuation in model.processController.shutdown { continuation.resume() } }
+    }
+
+    @MainActor
+    func testOldDNSConfirmationCannotExecuteDuringValidation() async throws {
+        let fixture = try ConfigurationFixture()
+        let url = try fixture.configuration("config.yml", contents: sample)
+        let marker = fixture.root.appendingPathComponent("dns")
+        let executable = try fixture.executable("touch '\(marker.path)'")
+        let validator = ControlledConfigurationValidator {}
+        let model = fixture.model(executable: executable, validator: validator)
+        model.importConfiguration(at: url)
+        func publish(_ service: String) async {
+            await model.applyLocalPublish(tunnelName: "sample-tunnel-id", hostname: "dev.example.com", service: service)
+        }
+        let first = Task { await publish("http_status:201") }
+        for _ in 0..<100 where validator.previewURL == nil { try await Task.sleep(nanoseconds: 5_000_000) }
+        let firstPreview = try XCTUnwrap(validator.previewURL)
+        validator.complete(with: .success(""))
+        await first.value
+        let plan = try XCTUnwrap(model.pendingDNSPlan)
+        let second = Task { await publish("http_status:202") }
+        for _ in 0..<100 where validator.previewURL == firstPreview { try await Task.sleep(nanoseconds: 5_000_000) }
+        XCTAssertTrue(model.isApplyingConfiguration)
+        await model.routeDNS(plan)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path))
+        validator.complete(with: .success(""))
+        await second.value
+        XCTAssertNotEqual(model.pendingDNSPlan, plan)
+    }
+
+    func testOfficialCLISelectsSpecificRuleAfterSerializationWhenAvailable() throws {
+        guard let path = ProcessInfo.processInfo.environment["PATH"]?.components(separatedBy: ":")
+            .map({ URL(fileURLWithPath: $0).appendingPathComponent("cloudflared").path })
+            .first(where: FileManager.default.isExecutableFile(atPath:)) else {
+            throw XCTSkip("本机未安装 cloudflared，跳过官方 CLI 规则匹配。")
+        }
+        let fixture = try ConfigurationFixture()
+        let source = """
+        "ingress" :
+        -
+         hostname: '*.example.com'
+         path: ^/api/
+         service: http_status:202
+         originRequest:
+           connectTimeout: 3s
+        -   hostname: dev.example.com
+            service: http://127.0.0.1:3000
+        - hostname: '*'
+          service: http_status:410
+        """
+        var document = try CloudflaredConfigParser().parse(contents: source)
+        document.upsert(hostname: "dev.example.com", path: "^/api/", service: "http_status:201")
+        let url = try fixture.configuration("config.yml", contents: CloudflaredConfigSerializer().serialize(document))
+        let prefix = ["tunnel", "--config", url.path, "ingress"]
+        let validate = try runTool(executable: path, arguments: prefix + ["validate"])
+        XCTAssertEqual(validate.status, 0, validate.output)
+        for (hostAndPath, service) in [("dev.example.com/api/test", "http_status:201"),
+                                       ("dev.example.com/else", "http://127.0.0.1:3000"),
+                                       ("sibling.example.com/api/test", "http_status:202"),
+                                       ("other.test/else", "http_status:410")] {
+            let result = try runTool(executable: path, arguments: prefix + ["rule", "https://" + hostAndPath])
+            XCTAssertEqual(result.status, 0, result.output)
+            XCTAssertTrue(result.output.contains(service), result.output)
+        }
+    }
+
+    @MainActor
+    func testRunningConfigurationOwnsRestartAndOtherDraftCanBeSaved() async throws {
+        let fixture = try ConfigurationFixture()
+        let id = UUID().uuidString.lowercased()
+        let contents = "tunnel: \(id)\ningress:\n- hostname: dev.example.com\n  service: http_status:200\n- service: http_status:404"
+        let first = try fixture.configuration("a.yml", contents: contents)
+        let second = try fixture.configuration("b.yml", contents: contents)
+        let executable = try fixture.executable("exec /bin/sleep 15")
+        let model = fixture.model(executable: executable)
+        model.importConfiguration(at: first)
+        try await model.processController.start(executableURL: executable, arguments: ["--config", first.path], tunnelName: id)
+        let running = model.processController.processState
+        XCTAssertTrue(model.canRestartTunnel(named: id))
+        model.importConfiguration(at: second)
+        XCTAssertFalse(model.canRestartTunnel(named: id))
+        var draft = try XCTUnwrap(model.configDocument)
+        draft.ingress[0].service = "http_status:201"
+        await model.saveStructuredConfiguration(draft)
+        XCTAssertNil(model.activationPrompt)
+        XCTAssertEqual(model.publishDraft.service, "http_status:201")
+        model.publishDraft.service = "http_status:202"
+        draft = try XCTUnwrap(model.configDocument)
+        draft.ingress[0].service = "http_status:203"
+        await model.saveStructuredConfiguration(draft)
+        XCTAssertEqual(model.publishDraft.service, "http_status:202")
+        model.restartTunnel(named: id)
+        XCTAssertEqual(model.processController.processState, running)
+        XCTAssertTrue(model.alertMessage?.contains("其他 Tunnel") == true)
+        await withCheckedContinuation { continuation in
+            model.processController.shutdown { continuation.resume() }
+        }
+    }
+
+    @MainActor
+    func testBootstrapRestoresSelectionAndRejectsReplacedOrMissingFile() async throws {
+        let fixture = try ConfigurationFixture()
+        let defaultDirectory = fixture.root.appendingPathComponent(".cloudflared")
+        try FileManager.default.createDirectory(at: defaultDirectory, withIntermediateDirectories: true)
+        _ = try fixture.configuration(".cloudflared/config.yml", contents: sample)
+        let id = UUID().uuidString.lowercased()
+        let url = try fixture.configuration("manual.yml", contents: "tunnel: \(id)\ningress:\n- service: http_status:404")
+        let executable = try fixture.executable("""
+        case " $* " in
+          *" --version "*) echo 'cloudflared version 2026.9.1' ;;
+          *" list "*) echo '[]' ;;
+          *" run "*) exec /bin/sleep 15 ;;
+        esac
+        """)
+        fixture.defaults.set(executable.path, forKey: "preferredExecutablePath")
+        fixture.model(executable: executable).importConfiguration(at: url)
+        let restored = fixture.model(executable: executable)
+        restored.startTunnelOnLaunch = true
+        await restored.bootstrap()
+        for _ in 0..<100 where restored.processController.managedTunnelName == nil {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(restored.selectedConfigURL, url)
+        XCTAssertEqual(restored.processController.managedTunnelName, id)
+        XCTAssertEqual(restored.startupAutomationMessage, "已按设置启动当前 Tunnel。")
+        await withCheckedContinuation { continuation in
+            restored.processController.shutdown { continuation.resume() }
+        }
+        _ = try fixture.configuration("manual.yml", contents: sample)
+        let replaced = fixture.model(executable: executable)
+        await replaced.bootstrap()
+        XCTAssertNil(replaced.selectedConfigURL)
+        XCTAssertEqual(replaced.processController.processState, .stopped)
+        try FileManager.default.removeItem(at: url)
+        let missing = fixture.model(executable: executable)
+        await missing.bootstrap()
+        XCTAssertNil(missing.selectedConfigURL)
+        XCTAssertEqual(missing.processController.processState, .stopped)
+    }
+
+    @MainActor
+    func testReplacedCredentialMustBeConfirmedBeforePublishOrStart() async throws {
+        let fixture = try ConfigurationFixture()
+        let source = "tunnel: shared\ncredentials-file: custom.json\ningress:\n- service: http_status:404"
+        let url = try fixture.configuration("manual.yml", contents: source)
+        let credential = try fixture.configuration("custom.json", contents: "first")
+        let marker = fixture.root.appendingPathComponent("started")
+        let executable = try fixture.executable("""
+        case " $* " in
+          *" list "*) echo '[]' ;;
+          *" run "*) touch '\(marker.path)' ;;
+        esac
+        """)
+        let model = fixture.model(executable: executable)
+        model.importConfiguration(at: url)
+        try Data("second".utf8).write(to: credential, options: .atomic)
+        await model.refreshTunnels()
+        await model.applyLocalPublish(tunnelName: "shared", hostname: "dev.example.com", service: "http_status:200")
+        XCTAssertNil(model.pendingDNSPlan)
+        XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), source)
+        model.startTunnel(named: "shared")
+        for _ in 0..<20 where !FileManager.default.fileExists(atPath: marker.path) { try await Task.sleep(nanoseconds: 5_000_000) }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path))
+
+        var draft = try XCTUnwrap(model.configDocument)
+        draft.upsert(hostname: "internal.example.com", service: "http_status:201")
+        await model.saveStructuredConfiguration(draft)
+        XCTAssertTrue(try String(contentsOf: url, encoding: .utf8).contains("internal.example.com"))
+        XCTAssertNil(model.pendingDNSPlan)
+        model.importConfiguration(at: url)
+        await model.applyLocalPublish(tunnelName: "shared", hostname: "dev.example.com", service: "http_status:200")
+        XCTAssertNotNil(model.pendingDNSPlan)
+    }
+
+    @MainActor
+    func testRestoringNamedTunnelRejectsReplacedCredentialAtSamePath() async throws {
+        let fixture = try ConfigurationFixture()
+        let url = try fixture.configuration("manual.yml", contents: "tunnel: shared\ncredentials-file: custom.json\ningress:\n- service: http_status:404")
+        let credential = try fixture.configuration("custom.json", contents: "first")
+        let executable = try fixture.executable("""
+        case " $* " in
+          *" --version "*) echo 'cloudflared version 2026.9.1' ;;
+          *" list "*) echo '[]' ;;
+          *" run "*) exec /bin/sleep 10 ;;
+        esac
+        """)
+        fixture.defaults.set(executable.path, forKey: "preferredExecutablePath")
+        let model = fixture.model(executable: executable)
+        model.importConfiguration(at: url)
+        model.startTunnelOnLaunch = true
+        try Data("second".utf8).write(to: credential, options: .atomic)
+        let restored = fixture.model(executable: executable)
+        await restored.bootstrap()
+        XCTAssertNil(restored.selectedConfigURL)
+        XCTAssertEqual(restored.processController.processState, .stopped)
+    }
+
+    @MainActor
+    func testRestartRechecksDiskAfterOriginalProcessStops() async throws {
+        try await checkQueuedRestart(switchConfiguration: false)
+    }
+
+    @MainActor
+    func testRestartRechecksSelectionAfterOriginalProcessStops() async throws {
+        try await checkQueuedRestart(switchConfiguration: true)
+    }
+
+    @MainActor
+    private func checkQueuedRestart(switchConfiguration: Bool) async throws {
+        let fixture = try ConfigurationFixture()
+        let id = UUID().uuidString
+        let url = try fixture.configuration("manual.yml", contents: "tunnel: \(id)\ningress:\n- service: http_status:404")
+        let marker = fixture.root.appendingPathComponent("starts")
+        let stopping = fixture.root.appendingPathComponent("stopping")
+        let release = fixture.root.appendingPathComponent("continue")
+        let executable = try fixture.executable("""
+        trap 'touch "\(stopping.path)"; while [ ! -f "\(release.path)" ]; do sleep 0.02; done; exit 0' TERM
+        echo run >> '\(marker.path)'
+        while :; do sleep 0.02; done
+        """)
+        let model = fixture.model(executable: executable)
+        model.importConfiguration(at: url)
+        model.startTunnel(named: id)
+        for _ in 0..<150 where !FileManager.default.fileExists(atPath: marker.path) { try await Task.sleep(nanoseconds: 10_000_000) }
+        model.restartTunnel(named: id)
+        for _ in 0..<150 where !FileManager.default.fileExists(atPath: stopping.path) { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: stopping.path))
+        let updated = try fixture.configuration(switchConfiguration ? "other.yml" : "manual.yml",
+                                                contents: "tunnel: changed\ningress:\n- service: http_status:201")
+        if switchConfiguration { model.importConfiguration(at: updated) }
+        try Data().write(to: release)
+        for _ in 0..<150 where model.processController.processState != .failed(exitCode: -1) { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertEqual(model.processController.processState, .failed(exitCode: -1))
+        XCTAssertEqual(try String(contentsOf: marker, encoding: .utf8), "run\n")
+        await withCheckedContinuation { continuation in model.processController.shutdown { continuation.resume() } }
+    }
+
+    @MainActor
+    func testConnectorConfirmationOnlyAppliesToDisplayedSave() async throws {
+        let fixture = try ConfigurationFixture()
+        let url = try fixture.configuration("config.yml", contents: sample)
+        let model = fixture.model(executable: try fixture.executable("exec /bin/sleep 5"))
+        model.importConfiguration(at: url)
+        func startPrompt(_ status: Int) async throws -> ConfigurationActivationPrompt {
+            await model.applyLocalPublish(tunnelName: "sample-tunnel-id", hostname: "dev.example.com", service: "http_status:\(status)")
+            model.dismissActivationPrompt(try XCTUnwrap(model.activationPrompt))
+            for _ in 0..<100 where model.activationPrompt == nil { try await Task.sleep(nanoseconds: 5_000_000) }
+            let prompt = try XCTUnwrap(model.activationPrompt)
+            guard case .confirmStart = prompt else { throw CocoaError(.coderInvalidValue) }
+            return prompt
+        }
+        let first = try await startPrompt(201)
+        let second = try await startPrompt(202)
+        XCTAssertNotEqual(first, second)
+        model.confirmActivationPrompt(first)
+        XCTAssertEqual(model.activationPrompt, second)
+        XCTAssertEqual(model.processController.processState, .stopped)
+    }
+
+    func testSharedBackupDirectoryRetainsItsModeAndContainsNoBackup() throws {
+        let fixture = try ConfigurationFixture()
+        let shared = fixture.root.appendingPathComponent("backups")
+        try FileManager.default.createDirectory(at: shared, withIntermediateDirectories: false)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: shared.path)
+        let url = try fixture.configuration("config.yml", contents: sample)
+        let store = CloudflaredConfigurationStore()
+        let document = try store.load(from: url)
+        let result = try store.save(document, to: url)
+        let backup = try XCTUnwrap(result.backupURL)
+        XCTAssertEqual(backup.deletingLastPathComponent().lastPathComponent, ".tunnelful-backups")
+        XCTAssertEqual(try Data(contentsOf: backup), Data(sample.utf8))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: shared.path), [])
+        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: shared.path)[.posixPermissions] as? Int, 0o755)
+    }
+
     private var testInstallation: CloudflaredInstallation {
         CloudflaredInstallation(
             executableURL: URL(fileURLWithPath: "/usr/bin/true"),
             version: "test",
             source: .custom
         )
+    }
+}
+
+private final class ConfigurationFixture {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    let suite = "app.ihopeful.Tunnelful.tests.\(UUID().uuidString)"
+    let defaults: UserDefaults
+
+    init() throws {
+        defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    }
+
+    deinit {
+        defaults.removePersistentDomain(forName: suite)
+        try? FileManager.default.removeItem(at: root)
+    }
+
+    func configuration(_ name: String, contents: String) throws -> URL {
+        let url = root.appendingPathComponent(name).standardizedFileURL
+        try Data(contents.utf8).write(to: url)
+        return url
+    }
+
+    func executable(_ script: String) throws -> URL {
+        let url = try configuration("cloudflared", contents: "#!/bin/sh\n\(script)\n")
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
+        return url
+    }
+
+    @MainActor
+    func model(executable: URL, validator: any ConfigurationValidating = SuccessfulConfigurationValidator()) -> AppModel {
+        AppModel(processController: TunnelProcessController(),
+                 locator: ConfigurationLocator(homeDirectory: root, systemDirectories: []),
+                 environmentInspector: EnvironmentInspector(homeDirectory: root),
+                 configurationValidator: validator,
+                 initialInstallation: CloudflaredInstallation(executableURL: executable, version: "test", source: .custom),
+                 userDefaults: defaults)
     }
 }
 

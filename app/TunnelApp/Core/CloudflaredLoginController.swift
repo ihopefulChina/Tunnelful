@@ -16,9 +16,11 @@ final class CloudflaredLoginController: ObservableObject {
 
     private let inspector: EnvironmentInspector
     private let redactor: any LogRedacting
+    private let prepareLaunch: (URL, [String], [String: String]) -> SupervisedProcessInvocation
     private let timeout: TimeInterval
     private let terminationGracePeriod: TimeInterval
     private var process: Process?
+    private var isShuttingDown = false
     private var cancellationRequested = false
     private var timedOut = false
     private var shutdownCompletion: (() -> Void)?
@@ -31,8 +33,10 @@ final class CloudflaredLoginController: ObservableObject {
         inspector: EnvironmentInspector = EnvironmentInspector(),
         redactor: any LogRedacting = SensitiveLogRedactor.shared,
         timeout: TimeInterval = 600,
-        terminationGracePeriod: TimeInterval = 5
+        terminationGracePeriod: TimeInterval = 5,
+        prepareLaunch: @escaping (URL, [String], [String: String]) -> SupervisedProcessInvocation = ProcessLifetimeSupervisor.wrapIfNeeded
     ) {
+        self.prepareLaunch = prepareLaunch
         self.inspector = inspector
         self.redactor = redactor
         self.timeout = timeout
@@ -40,7 +44,7 @@ final class CloudflaredLoginController: ObservableObject {
     }
 
     func start(executableURL: URL, completion: @escaping @MainActor @Sendable () -> Void) async {
-        guard process == nil else { return }
+        guard !isShuttingDown, process == nil else { return }
         guard FileManager.default.isExecutableFile(atPath: executableURL.path) else {
             state = .failed("所选 cloudflared 不可执行。")
             return
@@ -62,11 +66,7 @@ final class CloudflaredLoginController: ObservableObject {
         let outputCapture = LockedDataCapture()
         let errorCapture = LockedDataCapture()
         let drainGroup = DispatchGroup()
-        let launch = ProcessLifetimeSupervisor.wrapIfNeeded(
-            executableURL: executableURL,
-            arguments: ["tunnel", "login"],
-            environment: CloudflaredProcessEnvironment.sanitized()
-        )
+        let launch = prepareLaunch(executableURL, ["tunnel", "login"], CloudflaredProcessEnvironment.sanitized())
 
         process.executableURL = launch.executableURL
         process.arguments = launch.arguments
@@ -97,6 +97,8 @@ final class CloudflaredLoginController: ObservableObject {
             drainGroup.enter()
             drainGroup.enter()
             try process.run()
+            self.process = process
+            state = .running
             if let statusURL = launch.statusURL {
                 defer { try? FileManager.default.removeItem(at: statusURL) }
                 if case let .failed(message) = await ProcessLifetimeSupervisor.waitForChildStatus(at: statusURL) {
@@ -107,9 +109,7 @@ final class CloudflaredLoginController: ObservableObject {
                     throw CloudflaredError.processCouldNotStart(message)
                 }
             }
-            self.process = process
-            state = .running
-            scheduleTimeout()
+            if !cancellationRequested { scheduleTimeout() }
             startReading(
                 standardOutput.fileHandleForReading,
                 into: outputCapture,
@@ -131,7 +131,12 @@ final class CloudflaredLoginController: ObservableObject {
             try? standardError.fileHandleForReading.close()
             try? standardError.fileHandleForWriting.close()
             self.process = nil
-            state = .failed("无法启动官方登录：\(error.localizedDescription)")
+            killWorkItem?.cancel()
+            killWorkItem = nil
+            state = cancellationRequested ? .cancelled : .failed("无法启动官方登录：\(error.localizedDescription)")
+            let onShutdown = shutdownCompletion
+            shutdownCompletion = nil
+            onShutdown?()
         }
     }
 
@@ -142,6 +147,7 @@ final class CloudflaredLoginController: ObservableObject {
     }
 
     func shutdown(completion: @escaping () -> Void) {
+        isShuttingDown = true
         guard let process else {
             completion()
             return
@@ -255,7 +261,7 @@ final class CloudflaredLoginController: ObservableObject {
         timeoutWorkItem?.cancel()
         timeoutWorkItem = nil
         killWorkItem?.cancel()
-        ownedProcess.terminate()
+        if ownedProcess.isRunning { ownedProcess.terminate() }
         let item = DispatchWorkItem { [weak self, weak ownedProcess] in
             guard let self,
                   let ownedProcess,

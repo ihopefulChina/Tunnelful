@@ -180,6 +180,7 @@ struct OverviewView: View {
                         } label: {
                             Label("重新启动", systemImage: "arrow.clockwise")
                         }
+                        .disabled(runnableTunnel.map(model.canRestartTunnel(named:)) != true || model.isApplyingConfiguration || model.isRoutingDNS)
                         .help("停止后立即重新启动当前 Tunnel")
 
                         Button(role: .destructive) {
@@ -312,6 +313,9 @@ struct OverviewView: View {
         case .unreachable:
             return "进程仍在运行，但还没有注册成功的 Edge 连接。"
         case .unknown:
+            if model.isManagedConnectorActive && !process.registrationLogsVisible {
+                return "当前日志级别不输出 Edge 注册事件，无法判断连接状态。"
+            }
             return "尚未从托管进程的日志判断 Edge 状态。"
         }
     }

@@ -127,6 +127,9 @@ private struct EnvironmentContent: View {
                                 Task { await model.verifyCloudflareAccount() }
                             }
                             .disabled(model.tunnelDiscoveryState == .loading)
+                        } else if report.needsCustomCertificate {
+                            Button("更换配置…") { model.chooseConfiguration() }
+                                .disabled(model.isApplyingConfiguration || model.isRoutingDNS)
                         } else {
                             Button("开始官方登录…") {
                                 showLoginConfirmation = true
@@ -180,6 +183,7 @@ private struct EnvironmentContent: View {
     private var accountSetupDetail: String {
         switch loginController.state {
         case .idle:
+            if report.needsCustomCertificate { return "请修正当前配置的 origincert，或导入带有有效账户证书的配置。" }
             return report.hasCertificate
                 ? "已发现账户凭据；可主动验证账户与网络是否可用。"
                 : "登录在 Cloudflare 官方网页完成，Tunnelful 不接触密码。"

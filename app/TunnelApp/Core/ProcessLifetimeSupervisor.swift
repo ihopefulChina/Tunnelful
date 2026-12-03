@@ -106,7 +106,7 @@ enum ProcessLifetimeSupervisor {
             }
             break
         }
-        guard index < arguments.endIndex else { return nil }
+        guard parentPID > 0, index < arguments.endIndex else { return nil }
         let executablePath = arguments[index]
         guard !executablePath.isEmpty else { return nil }
         let childArguments = Array(arguments[arguments.index(after: index)...])
@@ -120,11 +120,8 @@ enum ProcessLifetimeSupervisor {
 
     /// Ends the watchdog and the process group it leads.
     ///
-    /// When this binary is supervising a child, the watchdog calls `setsid()` so
-    /// its PID is the process-group ID. Killing the group reaps `cloudflared`
-    /// even if the watchdog itself is SIGKILL'd. Tests that do not wrap keep
-    /// the launched process in the test runner's group; those paths only signal
-    /// the given PID.
+    /// The bundled watchdog and its connector share a dedicated process group.
+    /// Direct launches outside the application only signal the owned process.
     static func killSupervisedProcessTree(_ pid: pid_t) {
         if canSuperviseCurrentApp {
             _ = kill(-pid, SIGKILL)
@@ -165,83 +162,127 @@ enum ProcessLifetimeSupervisor {
     }
 
     private static func supervise(_ launch: SupervisedProcessLaunch) -> Int32 {
-        detachFromParentProcessGroup()
-
-        let child = Process()
-        child.executableURL = URL(fileURLWithPath: launch.executablePath)
-        child.arguments = launch.arguments
-        child.environment = CloudflaredProcessEnvironment.sanitized()
-        child.standardInput = FileHandle.nullDevice
-        child.standardOutput = FileHandle.standardOutput
-        child.standardError = FileHandle.standardError
-
-        do {
-            try child.run()
-            guard writeStatus("ok", to: launch.statusFilePath) else {
-                kill(child.processIdentifier, SIGKILL)
-                child.waitUntilExit()
-                _ = writeStatus("fail:无法写入看门狗状态。", to: launch.statusFilePath)
-                return childCouldNotStartExitCode
-            }
-        } catch {
-            let message = error.localizedDescription
-            _ = writeStatus("fail:\(message)", to: launch.statusFilePath)
-            FileHandle.standardError.write(
-                Data("Tunnelful 看门狗无法启动子进程：\(message)\n".utf8)
-            )
+        // Foundation.Process creates a separate process group on macOS. Spawn the
+        // connector in our group so the GUI can terminate both with one signal.
+        guard setsid() >= 0 || getpgrp() == getpid() || setpgid(0, 0) == 0 else {
+            _ = writeStatus("fail:无法创建独立进程组。", to: launch.statusFilePath)
             return childCouldNotStartExitCode
         }
+        let events = kqueue()
+        guard events >= 0 else {
+            _ = writeStatus("fail:无法创建进程监控队列。", to: launch.statusFilePath)
+            return childCouldNotStartExitCode
+        }
+        defer { close(events) }
+        _ = fcntl(events, F_SETFD, FD_CLOEXEC)
 
-        let childPID = child.processIdentifier
-        let stopLock = NSLock()
-        var didRequestStop = false
-        let requestStop: (Bool) -> Void = { escalate in
-            stopLock.lock()
-            defer { stopLock.unlock() }
-            guard child.isRunning else { return }
-            if escalate {
-                kill(childPID, SIGKILL)
-                return
-            }
-            guard !didRequestStop else { return }
-            didRequestStop = true
-            child.terminate()
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + terminationGracePeriod) {
-                if child.isRunning {
-                    kill(childPID, SIGKILL)
-                }
-            }
+        func observe(_ ident: UInt, _ filter: Int32, flags: UInt32 = 0) -> Bool {
+            var change = kevent64_s()
+            change.ident = UInt64(ident)
+            change.filter = Int16(filter)
+            change.flags = UInt16(EV_ADD)
+            change.fflags = flags
+            return kevent64(events, &change, 1, nil, 0, 0, nil) == 0
         }
 
         signal(SIGTERM, SIG_IGN)
         signal(SIGINT, SIG_IGN)
-        let signalQueue = DispatchQueue(label: "\(AppIdentity.bundleIdentifier).watchdog.signals")
-        let termSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: signalQueue)
-        termSource.setEventHandler { requestStop(false) }
-        termSource.resume()
-        let intSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: signalQueue)
-        intSource.setEventHandler { requestStop(false) }
-        intSource.resume()
-
-        var parentSource: DispatchSourceProcess?
-        if launch.parentPID > 0, kill(launch.parentPID, 0) != 0 {
-            requestStop(false)
-        } else if launch.parentPID > 0 {
-            let source = DispatchSource.makeProcessSource(
-                identifier: launch.parentPID,
-                eventMask: .exit,
-                queue: signalQueue
-            )
-            source.setEventHandler { requestStop(false) }
-            source.resume()
-            parentSource = source
+        guard observe(UInt(SIGTERM), EVFILT_SIGNAL), observe(UInt(SIGINT), EVFILT_SIGNAL) else {
+            _ = writeStatus("fail:无法监听进程终止信号。", to: launch.statusFilePath)
+            return childCouldNotStartExitCode
+        }
+        guard observe(UInt(launch.parentPID), EVFILT_PROC, flags: NOTE_EXIT) else {
+            _ = writeStatus("fail:无法监控启动此任务的应用，已取消启动。", to: launch.statusFilePath)
+            return childCouldNotStartExitCode
+        }
+        var childPID: pid_t = 0
+        let arguments = ([launch.executablePath] + launch.arguments).map { strdup($0) } + [nil]
+        let environment = CloudflaredProcessEnvironment.sanitized().map { strdup("\($0.key)=\($0.value)") } + [nil]
+        defer {
+            arguments.forEach { free($0) }
+            environment.forEach { free($0) }
+        }
+        var attributes: posix_spawnattr_t?
+        guard posix_spawnattr_init(&attributes) == 0 else {
+            _ = writeStatus("fail:无法初始化子进程属性。", to: launch.statusFilePath)
+            return childCouldNotStartExitCode
+        }
+        defer { posix_spawnattr_destroy(&attributes) }
+        var defaults = sigset_t()
+        sigemptyset(&defaults)
+        sigaddset(&defaults, SIGTERM)
+        sigaddset(&defaults, SIGINT)
+        posix_spawnattr_setsigdefault(&attributes, &defaults)
+        posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETSIGDEF))
+        let result = posix_spawn(&childPID, launch.executablePath, nil, &attributes, arguments, environment)
+        guard result == 0 else {
+            _ = writeStatus("fail:\(String(cString: strerror(result)))", to: launch.statusFilePath)
+            return childCouldNotStartExitCode
         }
 
-        child.waitUntilExit()
-        parentSource?.cancel()
-        termSource.cancel()
-        intSource.cancel()
-        return child.terminationStatus
+        var status: Int32 = 0
+        func reap(_ options: Int32) -> pid_t {
+            var result: pid_t
+            repeat { result = waitpid(childPID, &status, options) } while result < 0 && errno == EINTR
+            return result
+        }
+        let watchesChild = observe(UInt(childPID), EVFILT_PROC, flags: NOTE_EXIT)
+        let reportedStart = writeStatus("ok", to: launch.statusFilePath)
+        if !reportedStart { kill(childPID, SIGKILL) }
+        var stopDeadline: UInt64?
+        func requestStop() {
+            guard stopDeadline == nil else { return }
+            stopDeadline = DispatchTime.now().uptimeNanoseconds + UInt64(terminationGracePeriod * 1_000_000_000)
+            kill(0, SIGTERM)
+        }
+        while reap(WNOHANG) == 0 {
+            guard watchesChild else {
+                // A short-lived child may already be exiting during registration.
+                kill(childPID, SIGKILL)
+                _ = reap(0)
+                break
+            }
+            var event = kevent64_s()
+            let count: Int32
+            if let stopDeadline {
+                let now = DispatchTime.now().uptimeNanoseconds
+                let remaining = stopDeadline > now ? stopDeadline - now : 0
+                var timeout = timespec(tv_sec: Int(remaining / 1_000_000_000), tv_nsec: Int(remaining % 1_000_000_000))
+                count = remaining == 0 ? 0 : kevent64(events, nil, 0, &event, 1, 0, &timeout)
+            } else {
+                count = kevent64(events, nil, 0, &event, 1, 0, nil)
+            }
+            if count < 0 && errno == EINTR { continue }
+            if count <= 0 {
+                kill(childPID, SIGKILL)
+                _ = reap(0)
+                break
+            }
+            if event.filter == EVFILT_SIGNAL || event.ident == UInt(launch.parentPID) {
+                requestStop()
+            }
+        }
+        // A wrapper can exit before its helpers close the inherited log pipes.
+        // Remain the group leader until the owned group has drained.
+        var members = [pid_t](repeating: 0, count: 2)
+        func hasOtherMembers() -> Bool {
+            members.withUnsafeMutableBytes { buffer in
+                proc_listpgrppids(getpid(), buffer.baseAddress, Int32(buffer.count)) > 1
+            }
+        }
+        if hasOtherMembers() {
+            requestStop()
+            while hasOtherMembers() {
+                if let stopDeadline, DispatchTime.now().uptimeNanoseconds >= stopDeadline {
+                    kill(0, SIGKILL)
+                    break
+                }
+                usleep(20_000)
+            }
+        }
+        guard reportedStart else { return childCouldNotStartExitCode }
+        let signalNumber = status & 0x7f
+        return signalNumber == 0 ? (status >> 8) & 0xff : signalNumber
     }
 
     @discardableResult
@@ -256,15 +297,5 @@ enum ProcessLifetimeSupervisor {
             )
             return false
         }
-    }
-
-    private static func detachFromParentProcessGroup() {
-        // Leave the GUI process group before spawning cloudflared. Force Quit of
-        // the app group must not kill the watchdog before kqueue can run.
-        // The child inherits this session/group; do not setpgid after exec.
-        if setsid() != -1 {
-            return
-        }
-        _ = setpgid(0, 0)
     }
 }
